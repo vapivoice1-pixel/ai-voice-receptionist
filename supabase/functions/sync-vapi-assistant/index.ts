@@ -301,27 +301,72 @@ function resolveSpeed(raw: unknown): number {
   return Math.round(Math.min(MAX_SPEED, Math.max(MIN_SPEED, n)) * 100) / 100;
 }
 
+// Vapi voices that support Vapi Voices V2 (docs.vapi.ai/providers/voice/vapi-voices).
+// V2 is opt-in per assistant via `version: 2`; without it these voices run the old model.
+const VAPI_V2_VOICES = [
+  'Clara',
+  'Elliot',
+  'Emma',
+  'Godfrey',
+  'Kai',
+  'Layla',
+  'Naina',
+  'Neil',
+  'Nico',
+  'Sagar',
+  'Savannah',
+  'Sid',
+];
+// Retired by Vapi on 2026-03-01. A saved config that still names one is moved to Clara.
+const VAPI_RETIRED_VOICES = ['spencer', 'neha', 'harry', 'cole', 'paige', 'hana', 'lily', 'kylie'];
+
 /**
- * Vapi voice object. Unset voice -> Vapi "Clara" (matches the app default). A bare
- * voice_id with no provider is a legacy config and stays on ElevenLabs. Speed is
- * only sent for providers where it is a 0.8-1.2 multiplier (vapi, 11labs).
+ * Vapi voice object.
+ *  - Unset voice -> Vapi "Clara" (the app default). A bare voice_id with no provider is a
+ *    legacy config and stays on ElevenLabs.
+ *  - vapi: V2 voices get `version: 2` and a `language` (en / es / auto for bilingual).
+ *    Older voices get a v1 locale code, or none for bilingual (v1 cannot auto-detect).
+ *  - 11labs: when the owner picked a language, use Flash v2.5 (the only model that enforces
+ *    one) and pin en / es; bilingual leaves the language to the model. Untouched legacy
+ *    configs keep the provider default model and no language.
+ *  - speed is sent only for providers where it is a 0.8-1.2 multiplier (vapi, 11labs).
  */
-function buildVoice(cfg: any, language: VoiceLanguage): Record<string, unknown> {
+function buildVoice(cfg: any, language: VoiceLanguage): { voice: Record<string, unknown>; warnings: string[] } {
+  const warnings: string[] = [];
   const rawId = typeof cfg?.voice_id === 'string' ? cfg.voice_id.trim() : '';
   const provider = rawId ? normalizeVoiceProvider(cfg?.voice_provider) : DEFAULT_VOICE_PROVIDER;
-  const voice: Record<string, unknown> = {
-    provider,
-    voiceId: rawId || DEFAULT_VOICE_ID,
-  };
+  let voiceId = rawId || DEFAULT_VOICE_ID;
+
+  if (provider === 'vapi' && VAPI_RETIRED_VOICES.includes(voiceId.toLowerCase())) {
+    warnings.push(`Vapi retired the voice "${voiceId}"; using Clara instead.`);
+    voiceId = DEFAULT_VOICE_ID;
+  }
+
+  const voice: Record<string, unknown> = { provider, voiceId };
+
+  if (provider === 'vapi') {
+    const v2 = VAPI_V2_VOICES.find((n) => n.toLowerCase() === voiceId.toLowerCase());
+    if (v2) {
+      voice.voiceId = v2;
+      voice.version = 2;
+      voice.language = language === 'multi' ? 'auto' : language;
+    } else if (language === 'en') {
+      voice.language = 'en-US';
+    } else if (language === 'es') {
+      voice.language = 'es-ES';
+    }
+  }
+
   if (provider === 'vapi' || provider === '11labs') {
     voice.speed = resolveSpeed(cfg?.voice_speed);
   }
-  // The default ElevenLabs model is English-first; use the multilingual-capable one
-  // whenever the agent is not English-only.
-  if (provider === '11labs' && language !== 'en') {
-    voice.model = 'eleven_turbo_v2_5';
+
+  if (provider === '11labs' && (cfg?.voice_language === 'en' || cfg?.voice_language === 'es' || cfg?.voice_language === 'multi')) {
+    voice.model = 'eleven_flash_v2_5';
+    if (language !== 'multi') voice.language = language;
   }
-  return voice;
+
+  return { voice, warnings };
 }
 
 /**
@@ -330,7 +375,7 @@ function buildVoice(cfg: any, language: VoiceLanguage): Record<string, unknown> 
  * to "office" and say so instead of sending a value Vapi would reject.
  */
 function buildBackgroundSound(raw: unknown): { value: string; warning?: string } {
-  if (raw === 'office') return { value: 'office' };
+  if (raw === 'off') return { value: 'off' };
   if (raw === 'cafe') {
     const url = Deno.env.get('VAPI_CAFE_SOUND_URL');
     if (url) return { value: url };
@@ -339,7 +384,8 @@ function buildBackgroundSound(raw: unknown): { value: string; warning?: string }
       warning: 'Cafe background sound needs the VAPI_CAFE_SOUND_URL secret; using Office instead.',
     };
   }
-  return { value: 'off' };
+  // Unset or "office": Vapi's own default for phone calls.
+  return { value: 'office' };
 }
 
 function languagePromptLine(language: VoiceLanguage): string {
@@ -417,9 +463,9 @@ Deno.serve(async (req) => {
 
       const variableNames: string[] = (cfg.variables ?? []).map((v: any) => v.key);
       const language = resolveLanguage(cfg.voice_language);
-      const voice = buildVoice(cfg, language);
+      const { voice, warnings: voiceWarnings } = buildVoice(cfg, language);
       const background = buildBackgroundSound(cfg.background_sound);
-      const warnings: string[] = background.warning ? [background.warning] : [];
+      const warnings: string[] = [...voiceWarnings, ...(background.warning ? [background.warning] : [])];
       const assistant: Record<string, unknown> = {
         name: `${businessName} — ${wrapper === 'inbound' ? 'Inbound Receptionist' : 'Outbound Agent'}`,
         firstMessage: greeting,
@@ -522,6 +568,8 @@ Deno.serve(async (req) => {
         provider: voice.provider,
         voiceId: voice.voiceId,
         speed: voice.speed ?? null,
+        version: voice.version ?? null,
+        voiceLanguage: voice.language ?? null,
         language,
         backgroundSound: background.value === 'off' || background.value === 'office' ? background.value : 'cafe',
       };
