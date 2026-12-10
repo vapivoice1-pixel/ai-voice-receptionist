@@ -7,6 +7,7 @@
     "icon": "./assets/images/icon.png",
     "scheme": "myapp",
     "userInterfaceStyle": "automatic",
+    "owner": "vapi-voices-team",
     "ios": {
       "supportsTablet": true
     },
@@ -24,6 +25,11 @@
     ],
     "experiments": {
       "typedRoutes": true
+    },
+    "extra": {
+      "eas": {
+        "projectId": "9c430970-870e-426d-bb31-60176dca1c6d"
+      }
     }
   }
 }
