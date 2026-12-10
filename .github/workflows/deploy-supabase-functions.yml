@@ -24,4 +24,4 @@ jobs:
       # Deploys every function under supabase/functions (sync-vapi-assistant,
       # vapi-webhook, start-outbound-call, ...) using the verify_jwt settings in config.toml.
       - name: Deploy all edge functions
-        run: supabase functions deploy --project-ref "$SUPABASE_PROJECT_REF"
+        run: supabase functions deploy --project-ref "$SUPABASE_PROJECT_REF" --yes
