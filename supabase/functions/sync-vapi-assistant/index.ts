@@ -1,7 +1,270 @@
 // deno-lint-ignore-file no-explicit-any
+import { createClient } from 'npm:@supabase/supabase-js@2.58.0';
 
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Client-Info, Apikey',
+};
+
+const SETTINGS_ID = '00000000-0000-0000-0000-000000000001';
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Call routing. This block is intentionally identical in sync-vapi-assistant and
+// vapi-webhook (each function deploys as a single self-contained file).
+//
+// Semantics
+//   24_7             AI answers every call.
+//   scheduled        AI answers only inside the window (schedule_days x start-end).
+//   after_hours      AI answers only OUTSIDE the window (the window = business hours).
+//   missed_overflow  AI answers calls that reach the Vapi number after the owner's
+//                    phone went unanswered (conditional carrier forwarding); the
+//                    server never gates these by time.
+// A window is [start, end) in schedule_timezone. If end <= start it runs overnight
+// and belongs to the day it STARTS on (Fri 22:00-06:00 covers Sat 00:00-06:00).
+// A malformed schedule never drops calls: scheduled / after_hours fail open.
+// ---------------------------------------------------------------------------
+type RoutingMode = '24_7' | 'scheduled' | 'after_hours' | 'missed_overflow';
+
+const ROUTING_MODES: RoutingMode[] = ['24_7', 'scheduled', 'after_hours', 'missed_overflow'];
+const DAY_KEYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const DEFAULT_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+const DEFAULT_START = '09:00';
+const DEFAULT_END = '17:00';
+const DEFAULT_TIMEZONE = 'America/Los_Angeles';
+
+interface ResolvedRouting {
+  mode: RoutingMode;
+  days: string[];
+  start: string;
+  end: string;
+  startMin: number;
+  endMin: number;
+  timezone: string;
+  problems: string[];
+}
+
+interface RoutingDecision {
+  engage: boolean;
+  code:
+    | 'always_on'
+    | 'inside_window'
+    | 'outside_window'
+    | 'after_hours'
+    | 'business_hours'
+    | 'overflow'
+    | 'invalid_schedule';
+  reason: string;
+  short: string;
+  localTime: string;
+}
+
+function needsSchedule(mode: RoutingMode): boolean {
+  return mode === 'scheduled' || mode === 'after_hours';
+}
+
+function normalizeDay(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const key = v.trim().slice(0, 3).toLowerCase();
+  return DAY_KEYS.find((d) => d.toLowerCase() === key) ?? null;
+}
+
+function parseHHMM(v: unknown): number | null {
+  if (typeof v !== 'string') return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+function fmt12(hhmm: string): string {
+  const mins = parseHHMM(hhmm);
+  if (mins === null) return hhmm;
+  const h24 = Math.floor(mins / 60);
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${pad2(mins % 60)} ${h24 >= 12 ? 'PM' : 'AM'}`;
+}
+
+function describeDays(days: string[]): string {
+  const picked = DAY_KEYS.filter((d) => days.includes(d));
+  if (picked.length === 0) return 'no days';
+  if (picked.length === 7) return 'every day';
+  const runs: string[] = [];
+  let i = 0;
+  while (i < picked.length) {
+    let j = i;
+    while (j + 1 < picked.length && DAY_KEYS.indexOf(picked[j + 1]) === DAY_KEYS.indexOf(picked[j]) + 1) j += 1;
+    runs.push(j - i >= 2 ? `${picked[i]}-${picked[j]}` : picked.slice(i, j + 1).join(', '));
+    i = j + 1;
+  }
+  return runs.join(', ');
+}
+
+function describeSchedule(r: ResolvedRouting): string {
+  return `${describeDays(r.days)} ${fmt12(r.start)}-${fmt12(r.end)} ${r.timezone}`;
+}
+
+// deno-lint-ignore no-explicit-any
+function resolveRouting(cfg: any): ResolvedRouting {
+  const rawMode = cfg?.routing_mode;
+  const mode: RoutingMode = ROUTING_MODES.includes(rawMode)
+    ? rawMode
+    : cfg?.answer_247 === false
+      ? 'scheduled'
+      : '24_7';
+  const problems: string[] = [];
+
+  let days = DEFAULT_DAYS;
+  if (Array.isArray(cfg?.schedule_days)) {
+    const normalized = cfg.schedule_days.map(normalizeDay);
+    if (normalized.some((d: string | null) => d === null)) problems.push('unrecognized day name');
+    days = DAY_KEYS.filter((d) => normalized.includes(d));
+    if (days.length === 0) problems.push('no days selected');
+  }
+
+  const start = cfg?.schedule_start ? String(cfg.schedule_start) : DEFAULT_START;
+  const end = cfg?.schedule_end ? String(cfg.schedule_end) : DEFAULT_END;
+  let startMin = parseHHMM(start);
+  let endMin = parseHHMM(end);
+  if (startMin === null) {
+    problems.push(`invalid start time "${start}"`);
+    startMin = parseHHMM(DEFAULT_START)!;
+  }
+  if (endMin === null) {
+    problems.push(`invalid end time "${end}"`);
+    endMin = parseHHMM(DEFAULT_END)!;
+  }
+  if (startMin === endMin) problems.push('start and end time are the same');
+
+  let timezone = cfg?.schedule_timezone ? String(cfg.schedule_timezone) : DEFAULT_TIMEZONE;
+  if (!isValidTimeZone(timezone)) {
+    problems.push(`unknown time zone "${timezone}"`);
+    timezone = DEFAULT_TIMEZONE;
+  }
+
+  return { mode, days, start, end, startMin, endMin, timezone, problems };
+}
+
+function localParts(at: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(at);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  const weekday = get('weekday');
+  const hour = Number(get('hour')) % 24;
+  const minute = Number(get('minute'));
+  return { weekday, minutes: hour * 60 + minute, label: `${weekday} ${pad2(hour)}:${pad2(minute)}` };
+}
+
+function insideWindow(r: ResolvedRouting, weekday: string, minutes: number): boolean {
+  const today = r.days.includes(weekday);
+  if (r.startMin < r.endMin) {
+    return today && minutes >= r.startMin && minutes < r.endMin;
+  }
+  const prev = DAY_KEYS[(DAY_KEYS.indexOf(weekday) + 6) % 7];
+  return (today && minutes >= r.startMin) || (r.days.includes(prev) && minutes < r.endMin);
+}
+
+function evaluateRouting(r: ResolvedRouting, at: Date = new Date()): RoutingDecision {
+  const { weekday, minutes, label } = localParts(at, r.timezone);
+  const localTime = `${label} ${r.timezone}`;
+
+  if (r.mode === '24_7') {
+    return { engage: true, code: 'always_on', reason: 'Routing is 24/7.', short: '24/7', localTime };
+  }
+  if (r.mode === 'missed_overflow') {
+    return {
+      engage: true,
+      code: 'overflow',
+      reason: 'Missed / overflow call handed to the AI.',
+      short: 'missed/overflow call',
+      localTime,
+    };
+  }
+  if (r.problems.length > 0) {
+    return {
+      engage: true,
+      code: 'invalid_schedule',
+      reason: `Routing schedule is invalid (${r.problems.join('; ')}); answering by default.`,
+      short: 'invalid schedule, answered by default',
+      localTime,
+    };
+  }
+
+  const inside = insideWindow(r, weekday, minutes);
+  const win = describeSchedule(r);
+  if (r.mode === 'scheduled') {
+    return inside
+      ? {
+          engage: true,
+          code: 'inside_window',
+          reason: `Inside scheduled hours (${win}); local time ${localTime}.`,
+          short: 'inside scheduled hours',
+          localTime,
+        }
+      : {
+          engage: false,
+          code: 'outside_window',
+          reason: `Outside scheduled hours (${win}); local time ${localTime}.`,
+          short: 'outside scheduled hours',
+          localTime,
+        };
+  }
+  return inside
+    ? {
+        engage: false,
+        code: 'business_hours',
+        reason: `During business hours (${win}) and routing is After Hours Only; local time ${localTime}.`,
+        short: 'during business hours (After Hours Only)',
+        localTime,
+      }
+    : {
+        engage: true,
+        code: 'after_hours',
+        reason: `After hours (business hours ${win}); local time ${localTime}.`,
+        short: 'after hours',
+        localTime,
+      };
+}
+
+/** One prompt line so the assistant knows why it is picking up this call. */
+function routingPromptLine(r: ResolvedRouting): string {
+  switch (r.mode) {
+    case 'scheduled':
+      return `Call routing: you only answer during the owner's scheduled hours (${describeSchedule(r)}). Behave as the business's live receptionist.`;
+    case 'after_hours':
+      return `Call routing: you cover calls outside business hours (business hours are ${describeSchedule(r)}). The team is currently unavailable: help with what you can, take a detailed message, and offer the next available appointment.`;
+    case 'missed_overflow':
+      return 'Call routing: you only receive calls the team could not answer. Briefly apologize that nobody was available, then help or take a detailed message.';
+    default:
+      return 'Call routing: you answer every call, 24/7.';
+  }
 }
 
 Deno.serve(async (req) => {
@@ -33,11 +296,31 @@ Deno.serve(async (req) => {
     const wrappers: Array<'inbound' | 'outbound'> =
       mode === 'both' ? ['inbound', 'outbound'] : [mode];
     const results: Record<string, unknown> = {};
+    let routingInvalid = false;
 
     for (const wrapper of wrappers) {
       const cfg: any = { ...((wrapper === 'inbound' ? s.inbound_config : s.outbound_config) ?? {}) };
       if (!cfg.greeting && s.first_message) cfg.greeting = s.first_message;
       if (!cfg.greeting && s.greeting) cfg.greeting = s.greeting;
+
+      // Call routing applies to the inbound receptionist only. A broken schedule is
+      // rejected here instead of being pushed to Vapi, so it can never silently
+      // turn into "AI never answers" or "AI always answers".
+      let routing: ResolvedRouting | null = null;
+      let routingDecision: RoutingDecision | null = null;
+      if (wrapper === 'inbound') {
+        routing = resolveRouting(cfg);
+        if (needsSchedule(routing.mode) && routing.problems.length > 0) {
+          routingInvalid = true;
+          results[wrapper] = {
+            ok: false,
+            code: 'invalid_routing',
+            error: `Invalid call routing schedule: ${routing.problems.join('; ')}. Fix it in Agent Setup and save again.`,
+          };
+          continue;
+        }
+        routingDecision = evaluateRouting(routing, new Date());
+      }
 
       const businessName = s.business_name || 'the business';
       const greeting = cfg.greeting || 'Thanks for calling! How can I help you today?';
@@ -73,6 +356,7 @@ Deno.serve(async (req) => {
                 systemPrompt,
                 `Business name: ${businessName}`,
                 `Business hours: ${s.business_hours || 'Not specified'}`,
+                routing ? routingPromptLine(routing) : '',
                 wrapper === 'inbound'
                   ? `Booking rules: ${cfg.booking_rules || 'Book during business hours, 30-minute slots.'}`
                   : `This agent also places follow-up calls: confirm identity, state the reason, and keep it short.`,
@@ -133,6 +417,19 @@ Deno.serve(async (req) => {
         }
       }
 
+      const routingInfo =
+        routing && routingDecision
+          ? {
+              mode: routing.mode,
+              schedule_days: routing.days,
+              schedule_start: routing.start,
+              schedule_end: routing.end,
+              schedule_timezone: routing.timezone,
+              ai_engaged_now: routingDecision.engage,
+              reason: routingDecision.reason,
+            }
+          : undefined;
+
       const existingId: string | undefined = cfg.assistant_id;
       const url = existingId
         ? `https://api.vapi.ai/assistant/${existingId}`
@@ -162,13 +459,13 @@ Deno.serve(async (req) => {
         .update(wrapper === 'inbound' ? { inbound_config: cfg } : { outbound_config: cfg })
         .eq('id', SETTINGS_ID);
       if (updateErr) {
-        results[wrapper] = { ok: true, assistant_id: vapiData.id, warning: updateErr.message };
+        results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo, warning: updateErr.message };
       } else {
-        results[wrapper] = { ok: true, assistant_id: vapiData.id };
+        results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo };
       }
     }
 
-    return json({ ok: true, mode, results });
+    return json({ ok: !routingInvalid, mode, results }, routingInvalid ? 422 : 200);
   } catch (e) {
     return json({ ok: false, error: e instanceof Error ? e.message : 'Unexpected error' }, 500);
   }
