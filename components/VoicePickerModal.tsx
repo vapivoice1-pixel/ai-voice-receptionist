@@ -14,8 +14,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Speech from 'expo-speech';
-import { Sound } from 'expo-av/build/Audio';
-import * as AudioNS from 'expo-av/build/Audio';
+import { Audio } from 'expo-av';
 import {
   Check,
   ChevronDown,
@@ -39,6 +38,13 @@ import type { WrapperConfig } from '@/lib/types';
 export type VoiceProvider = 'vapi' | '11labs';
 export type VoiceLanguage = 'en' | 'es' | 'multi';
 export type BackgroundSound = 'off' | 'office' | 'cafe';
+export type LatencyTier = 'ultra' | 'low' | 'medium';
+
+const LATENCY_LABEL: Record<LatencyTier, string> = {
+  ultra: 'Ultra-low',
+  low: 'Low',
+  medium: 'Medium',
+};
 
 export interface CatalogVoice {
   /** Stable key, `${provider}:${voiceId}`. */
@@ -51,9 +57,9 @@ export interface CatalogVoice {
   aliases?: string[];
   gender: 'female' | 'male';
   tags: string[];
-  /** Typical first-audio latency in milliseconds (curated estimate). */
-  latencyMs: number;
-  /** Naturalness rating out of 5 (curated estimate). */
+  /** Relative response speed tier (curated ranking, not a benchmark). */
+  latency: LatencyTier;
+  /** Naturalness rating out of 5 in half steps (curated ranking, not a benchmark). */
   humanness: number;
   /** Optional hosted preview clip. Absent = on-device sample is used. */
   previewUrl?: string;
@@ -83,35 +89,75 @@ function v(
   voiceId: string,
   gender: 'female' | 'male',
   tags: string[],
-  latencyMs: number,
+  latency: LatencyTier,
   humanness: number,
-  aliases?: string[]
+  extra?: { aliases?: string[]; previewUrl?: string }
 ): CatalogVoice {
-  return { key: `${provider}:${voiceId}`, name, provider, voiceId, gender, tags, latencyMs, humanness, aliases };
+  return {
+    key: `${provider}:${voiceId}`,
+    name,
+    provider,
+    voiceId,
+    gender,
+    tags,
+    latency,
+    humanness,
+    aliases: extra?.aliases,
+    previewUrl: extra?.previewUrl,
+  };
 }
 
+const VAPI_SAMPLE_BASE = 'https://docs.vapi.ai/_fern-files/vapi.docs.buildwithfern.com';
+const vapiSample = (hash: string, name: string) => `${VAPI_SAMPLE_BASE}/${hash}/static/audio/${name}-sample.wav`;
+
 /**
- * Curated catalog. Latency / humanness are editorial estimates for ordering and
- * comparison, not live measurements. Clara is the default and always first.
- * Optional hosted preview clips can be served from
- * EXPO_PUBLIC_VOICE_PREVIEW_BASE_URL as `<base>/<provider>/<voiceId>.mp3`.
+ * Vapi voices that were retired on 2026-03-01. A saved config that still points at
+ * one of these is shown (and synced) as Clara instead of failing at call time.
+ */
+export const RETIRED_VAPI_VOICES = ['spencer', 'neha', 'harry', 'cole', 'paige', 'hana', 'lily', 'kylie'];
+
+/**
+ * Curated catalog. Clara is the default and always first.
+ *
+ * - Vapi voices are the active voices that support Vapi Voices V2 (docs.vapi.ai/providers/voice/vapi-voices);
+ *   gender comes from that table. Their preview clips are Vapi's published samples.
+ * - ElevenLabs ids are ElevenLabs default-voice ids; Sarah/Rachel/Matilda also match the
+ *   short names older configs stored (aliases).
+ * - Style tags beyond the ones in Vapi's table, plus latency tiers and humanness, are
+ *   editorial rankings used for filtering and comparing. They are not benchmarks.
  */
 export const VOICE_CATALOG: CatalogVoice[] = [
-  v('vapi', 'Clara', 'Clara', 'female', ['Warm', 'Empathetic', 'Natural'], 180, 4.9),
-  v('vapi', 'Elliot', 'Elliot', 'male', ['Calm', 'Professional'], 190, 4.7),
-  v('vapi', 'Savannah', 'Savannah', 'female', ['Friendly', 'Upbeat'], 195, 4.7),
-  v('vapi', 'Cole', 'Cole', 'male', ['Crisp', 'Confident'], 185, 4.6),
-  v('vapi', 'Paige', 'Paige', 'female', ['Crisp', 'Professional'], 190, 4.6),
-  v('vapi', 'Harry', 'Harry', 'male', ['Warm', 'Friendly'], 200, 4.6),
-  v('vapi', 'Lily', 'Lily', 'female', ['Calm', 'Soothing'], 195, 4.7),
-  v('vapi', 'Rohan', 'Rohan', 'male', ['Calm', 'Clear'], 200, 4.5),
-  v('11labs', 'Sarah', 'EXAVITQu4vr4xnSDxMaL', 'female', ['Warm', 'Empathetic'], 320, 4.8, ['sarah']),
-  v('11labs', 'Rachel', '21m00Tcm4TlvDq8ikWAM', 'female', ['Calm', 'Professional'], 340, 4.8, ['rachel']),
-  v('11labs', 'Matilda', 'XrExE9yKIg1WjnnlVkGX', 'female', ['Warm', 'Friendly'], 330, 4.7, ['matilda']),
-  v('11labs', 'Domi', 'AZnzlk1XvdvUeBnXmlld', 'female', ['Crisp', 'Confident'], 325, 4.6),
-  v('11labs', 'Adam', 'pNInz6obpgDQGcFmaJgB', 'male', ['Crisp', 'Authoritative'], 335, 4.7),
-  v('11labs', 'Josh', 'TxGEqnHWrfWFTfGW9XjX', 'male', ['Warm', 'Conversational'], 330, 4.7),
-  v('11labs', 'Antoni', 'ErXwobaYiN019PkySvjV', 'male', ['Calm', 'Empathetic'], 340, 4.6),
+  v('vapi', 'Clara', 'Clara', 'female', ['Natural', 'Professional', 'Warm', 'Empathetic'], 'ultra', 5, {
+    previewUrl: vapiSample('d0f1810c2ef5186aa9075ac7546ae2d49ce4507627100d221ede6c85fbfc45d9', 'clara'),
+  }),
+  v('vapi', 'Elliot', 'Elliot', 'male', ['Natural', 'Calm'], 'ultra', 4.5, {
+    previewUrl: vapiSample('6e6a3eb414a7a5106bc12283145f4194b575e9e5e05d6dd9d19a3fcf0d605c4a', 'elliot'),
+  }),
+  v('vapi', 'Savannah', 'Savannah', 'female', ['Natural', 'Friendly', 'Warm'], 'ultra', 4.5, {
+    previewUrl: vapiSample('2e546c5711500d4c0548915e43f77c45895ea42d618e3b09ac8ee58856e6dae9', 'savannah'),
+  }),
+  v('vapi', 'Emma', 'Emma', 'female', ['Natural', 'Friendly', 'Warm'], 'ultra', 4.5, {
+    previewUrl: vapiSample('ee8e5dcf268c4fd3b6f86f5f8503ae11e916367557b3d4593b7f487ec45e6334', 'emma'),
+  }),
+  v('vapi', 'Layla', 'Layla', 'female', ['Natural', 'Friendly', 'Empathetic'], 'ultra', 4.5, {
+    previewUrl: vapiSample('e3e3addbe31e154ff798dc7cc76da2aef89c0259205bd39e3f381328326fa65e', 'layla'),
+  }),
+  v('vapi', 'Kai', 'Kai', 'male', ['Natural', 'Helpful', 'Crisp'], 'ultra', 4.5, {
+    previewUrl: vapiSample('e62bcc299bdd414e2257a7cda62663091c53f90c641da4288fc2dcd2771c2f08', 'kai'),
+  }),
+  v('vapi', 'Godfrey', 'Godfrey', 'male', ['Natural', 'Professional', 'Crisp'], 'ultra', 4.5, {
+    previewUrl: vapiSample('0f09df2fd8cd5ddd7a58e9caee5c7af21863c81ffa97ed540ab3d5f2350afbbc', 'godfrey'),
+  }),
+  v('vapi', 'Sid', 'Sid', 'male', ['Natural', 'Calm'], 'ultra', 4.5, {
+    previewUrl: vapiSample('4dd45977cf6ed2b446fda04a3e1e4ed7e15c8c158d924050bfbdec7b79852a22', 'sid'),
+  }),
+  v('11labs', 'Sarah', 'EXAVITQu4vr4xnSDxMaL', 'female', ['Warm', 'Empathetic'], 'low', 4.5, { aliases: ['sarah'] }),
+  v('11labs', 'Rachel', '21m00Tcm4TlvDq8ikWAM', 'female', ['Calm', 'Professional'], 'low', 4.5, { aliases: ['rachel'] }),
+  v('11labs', 'Matilda', 'XrExE9yKIg1WjnnlVkGX', 'female', ['Warm', 'Friendly'], 'low', 4.5, { aliases: ['matilda'] }),
+  v('11labs', 'Domi', 'AZnzlk1XvdvUeBnXmlld', 'female', ['Crisp', 'Confident'], 'low', 4),
+  v('11labs', 'Adam', 'pNInz6obpgDQGcFmaJgB', 'male', ['Crisp', 'Authoritative'], 'low', 4.5),
+  v('11labs', 'Josh', 'TxGEqnHWrfWFTfGW9XjX', 'male', ['Warm', 'Conversational'], 'low', 4.5),
+  v('11labs', 'Antoni', 'ErXwobaYiN019PkySvjV', 'male', ['Calm', 'Empathetic'], 'low', 4),
 ];
 
 export const DEFAULT_VOICE: CatalogVoice = VOICE_CATALOG[0];
@@ -135,6 +181,7 @@ export function findVoice(
   if (!id) return DEFAULT_VOICE;
   const p = normalizeProvider(provider);
   const lower = id.toLowerCase();
+  if (p === 'vapi' && RETIRED_VAPI_VOICES.includes(lower)) return DEFAULT_VOICE;
   const matches = (c: CatalogVoice) =>
     c.voiceId.toLowerCase() === lower || (c.aliases ?? []).some((a) => a.toLowerCase() === lower);
   return VOICE_CATALOG.find((c) => (!p || c.provider === p) && matches(c)) ?? null;
@@ -149,7 +196,7 @@ export function voiceFromConfig(cfg: Partial<WrapperConfig>): VoiceSelection {
     speed: clampSpeed(speedRaw),
     language: cfg.voice_language === 'es' || cfg.voice_language === 'multi' ? cfg.voice_language : 'en',
     backgroundSound:
-      cfg.background_sound === 'office' || cfg.background_sound === 'cafe' ? cfg.background_sound : 'off',
+      cfg.background_sound === 'off' || cfg.background_sound === 'cafe' ? cfg.background_sound : 'office',
   };
 }
 
@@ -246,14 +293,19 @@ function sampleText(language: VoiceLanguage): string {
     : 'Hi, thanks for calling! How can I help you today?';
 }
 
-function loadSound(url: string, onStatus: (s: { isLoaded: boolean; didJustFinish?: boolean }) => void): Promise<Sound> {
-  return new Promise<Sound>((resolve, reject) => {
+type PlaybackSound = InstanceType<typeof Audio.Sound>;
+
+function loadSound(
+  url: string,
+  onStatus: (s: { isLoaded: boolean; didJustFinish?: boolean }) => void
+): Promise<PlaybackSound> {
+  return new Promise<PlaybackSound>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
       settled = true;
       reject(new Error('preview timed out'));
     }, LOAD_TIMEOUT_MS);
-    Sound.createAsync({ uri: url }, { shouldPlay: true }, (status) =>
+    Audio.Sound.createAsync({ uri: url }, { shouldPlay: true }, (status) =>
       onStatus({
         isLoaded: status.isLoaded,
         didJustFinish: status.isLoaded ? status.didJustFinish : undefined,
@@ -281,13 +333,15 @@ function loadSound(url: string, onStatus: (s: { isLoaded: boolean; didJustFinish
 function useVoiceSample() {
   const [playingKey, setPlayingKey] = useState<string | null>(null);
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
-  const soundRef = useRef<Sound | null>(null);
+  const soundRef = useRef<PlaybackSound | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const tokenRef = useRef(0);
   const activeRef = useRef<string | null>(null);
 
   const stop = useCallback(async () => {
     tokenRef.current += 1;
     activeRef.current = null;
+    setNotice(null);
     try {
       Speech.stop();
     } catch {
@@ -327,7 +381,7 @@ function useVoiceSample() {
       const url = previewUrlFor(voice);
       if (url) {
         try {
-          await AudioNS.setAudioModeAsync({ playsInSilentModeIOS: true }).catch(() => undefined);
+          await Audio.setAudioModeAsync({ playsInSilentModeIOS: true }).catch(() => undefined);
           const sound = await loadSound(url, (status) => {
             if (status.isLoaded && status.didJustFinish && alive()) void stop();
           });
@@ -360,6 +414,11 @@ function useVoiceSample() {
         });
         setLoadingKey(null);
         setPlayingKey(voice.key);
+        setNotice(
+          url
+            ? "Couldn't load this voice's sample, so your device is reading a short line instead. It won't sound like the real voice."
+            : "No sample clip for this voice, so your device is reading a short line instead. It won't sound like the real voice."
+        );
       } catch {
         activeRef.current = null;
         setPlayingKey(null);
@@ -375,12 +434,41 @@ function useVoiceSample() {
     };
   }, [stop]);
 
-  return { playingKey, loadingKey, toggle, stop };
+  return { playingKey, loadingKey, notice, toggle, stop };
 }
 
 // ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
+/** Badge text for a voice: Vapi v2 voices are "v2 · Latest"; others show their provider. */
+export function voiceBadgeLabel(voice: CatalogVoice | null, provider?: string | null): string {
+  if (voice) return voice.provider === 'vapi' ? 'v2 · Latest' : PROVIDER_LABEL[voice.provider];
+  const p = normalizeProvider(provider);
+  if (p === 'vapi') return 'Vapi';
+  if (p === '11labs') return 'ElevenLabs';
+  return 'Custom';
+}
+
+/** Latency tier + humanness rating. `voice` null = custom id, unrated. */
+export function VoiceMetrics({ voice }: { voice: CatalogVoice | null }) {
+  return (
+    <View style={styles.metricRow}>
+      <View style={styles.metric}>
+        <Zap color={colors.amber} size={12} />
+        <Text style={styles.metricText}>
+          {voice ? `Latency: ${LATENCY_LABEL[voice.latency]}` : 'Latency: n/a'}
+        </Text>
+      </View>
+      <View style={styles.metric}>
+        <Star color={colors.accent} size={12} />
+        <Text style={styles.metricText}>
+          {voice ? `Humanness: ${voice.humanness}/5` : 'Humanness: n/a'}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 export function ProviderBadge({ provider }: { provider: VoiceProvider }) {
   return (
     <View style={[styles.badge, provider === 'vapi' ? styles.badgeVapi : styles.badgeEleven]}>
@@ -428,16 +516,7 @@ function VoiceRow({
             </View>
           ))}
         </View>
-        <View style={styles.metricRow}>
-          <View style={styles.metric}>
-            <Zap color={colors.amber} size={12} />
-            <Text style={styles.metricText}>{voice.latencyMs} ms latency</Text>
-          </View>
-          <View style={styles.metric}>
-            <Star color={colors.accent} size={12} />
-            <Text style={styles.metricText}>{voice.humanness.toFixed(1)} humanness</Text>
-          </View>
-        </View>
+        <VoiceMetrics voice={voice.tags.includes('Custom') ? null : voice} />
       </View>
       <Pressable
         onPress={onToggle}
@@ -525,7 +604,7 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
       voiceId: selection.voiceId,
       gender: 'female',
       tags: ['Custom'],
-      latencyMs: 0,
+      latency: 'medium',
       humanness: 0,
     };
   }, [selectedVoice, selection.provider, selection.voiceId]);
@@ -638,10 +717,17 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
           }
           ListFooterComponent={
             <Text style={styles.footnote}>
-              Previews play a hosted clip when one is available, otherwise a short on-device sample.
+              Vapi voices play Vapi's own sample clip. If a clip can't load (offline, or none exists), a
+              short on-device sample plays instead.
             </Text>
           }
         />
+
+        {sample.notice ? (
+          <View style={styles.noticeBox}>
+            <Text style={styles.noticeText}>{sample.notice}</Text>
+          </View>
+        ) : null}
 
         <View style={styles.footer}>
           <Pressable
@@ -727,6 +813,11 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
                   />
                 ))}
               </View>
+              {selection.backgroundSound === 'cafe' ? (
+                <Text style={styles.tuneHint}>
+                  Cafe plays an audio file hosted by your server. Until one is configured, calls use Office.
+                </Text>
+              ) : null}
             </View>
           ) : null}
 
@@ -772,6 +863,17 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
 }
 
 const styles = StyleSheet.create({
+  noticeBox: {
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.sm,
+    backgroundColor: 'rgba(245,158,11,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.4)',
+  },
+  noticeText: { color: colors.amber, fontFamily: font.medium, fontSize: 12 },
+  tuneHint: { color: colors.textDim, fontFamily: font.medium, fontSize: 12, marginTop: 6 },
   safe: { flex: 1, backgroundColor: colors.bg },
   flex: { flex: 1 },
   pressed: { opacity: 0.85 },
