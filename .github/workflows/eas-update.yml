@@ -16,6 +16,7 @@ jobs:
       - uses: expo/expo-github-action@v8
         with:
           eas-version: latest
+          packager: npm
           token: ${{ secrets.EXPO_TOKEN }}
       - run: npm ci
       - run: npx eas-cli update --branch preview --message "Preview update from main"
