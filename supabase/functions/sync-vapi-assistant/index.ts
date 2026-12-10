@@ -1,17 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
-import { createClient } from 'npm:@supabase/supabase-js@2.58.0';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Client-Info, Apikey',
-};
-
-const SETTINGS_ID = '00000000-0000-0000-0000-000000000001';
-
-function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   });
 }
