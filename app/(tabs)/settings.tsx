@@ -32,10 +32,8 @@ import {
   RefreshCcw,
   RotateCcw,
   Save,
-  Star,
   Timer,
   X,
-  Zap,
 } from 'lucide-react-native';
 import { colors, font, radius, spacing } from '@/lib/theme';
 import { supabase } from '@/lib/supabase';
@@ -46,8 +44,10 @@ import {
 import { CARRIERS, PRESET_PACKAGES, type DynamicVariable } from '@/lib/presets';
 import { RetryBanner } from '@/components/RetryBanner';
 import {
+  VoiceMetrics,
   VoicePickerModal,
   findVoice,
+  voiceBadgeLabel,
   voiceSelectionToConfig,
   type VoiceSelection,
 } from '@/components/VoicePickerModal';
@@ -509,23 +509,10 @@ function VoiceCard({
               {name}
             </Text>
             <View style={styles.versionBadge}>
-              <Text style={styles.versionBadgeText}>v2 · Latest</Text>
+              <Text style={styles.versionBadgeText}>{voiceBadgeLabel(voice, provider)}</Text>
             </View>
           </View>
-          <View style={styles.voiceMetrics}>
-            <View style={styles.voiceMetric}>
-              <Zap color={colors.amber} size={12} />
-              <Text style={styles.voiceMetricText}>
-                {voice ? `${voice.latencyMs} ms latency` : 'Latency n/a'}
-              </Text>
-            </View>
-            <View style={styles.voiceMetric}>
-              <Star color={colors.accent} size={12} />
-              <Text style={styles.voiceMetricText}>
-                {voice ? `${voice.humanness.toFixed(1)} humanness` : 'Humanness n/a'}
-              </Text>
-            </View>
-          </View>
+          <VoiceMetrics voice={voice} />
         </View>
       </View>
       <Pressable
@@ -1348,9 +1335,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(34,211,238,0.1)',
   },
   versionBadgeText: { color: colors.accent, fontFamily: font.semiBold, fontSize: 10 },
-  voiceMetrics: { flexDirection: 'row', gap: 14, marginTop: 5 },
-  voiceMetric: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  voiceMetricText: { color: colors.textDim, fontFamily: font.medium, fontSize: 12 },
   changeVoiceBtn: {
     alignItems: 'center',
     justifyContent: 'center',
