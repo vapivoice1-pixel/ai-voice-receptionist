@@ -1,0 +1,13 @@
+project_id = "mwirzvkhqyjzamvnqxah"
+
+[functions.vapi-webhook]
+verify_jwt = false
+
+[functions.takeover]
+verify_jwt = true
+
+[functions.sync-vapi-assistant]
+verify_jwt = true
+
+[functions.start-outbound-call]
+verify_jwt = true

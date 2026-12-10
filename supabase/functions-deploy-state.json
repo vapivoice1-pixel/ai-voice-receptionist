@@ -1,0 +1,21 @@
+{
+  "projectId": "73568168",
+  "functions": {
+    "takeover": {
+      "hasChanged": false,
+      "hash": "94f9e442952c4880aa8fe915333156ab6c535aeb713ba4f2980f74c4311dc6f2"
+    },
+    "vapi-webhook": {
+      "hasChanged": false,
+      "hash": "75a3faadf67f9cf28d072012a45ac9230db63a737caafac6226b1b9f9db3fcc3"
+    },
+    "start-outbound-call": {
+      "hasChanged": false,
+      "hash": "e86ba098bf597039ff8b65b01b97e5decf6f22b123c8202000472de5bd224a96"
+    },
+    "sync-vapi-assistant": {
+      "hasChanged": false,
+      "hash": "c63fd4101bd38d8d0b15db1fb75b63e26f40a6825954d68bfc2f4899498dfd63"
+    }
+  }
+}
