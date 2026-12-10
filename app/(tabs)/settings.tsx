@@ -46,6 +46,7 @@ import {
 import { CARRIERS, PRESET_PACKAGES, type DynamicVariable } from '@/lib/presets';
 import { RetryBanner } from '@/components/RetryBanner';
 import {
+  ProviderBadge,
   VoicePickerModal,
   findVoice,
   voiceSelectionToConfig,
@@ -511,6 +512,7 @@ function VoiceCard({
             <View style={styles.versionBadge}>
               <Text style={styles.versionBadgeText}>v2 · Latest</Text>
             </View>
+            {voice ? <ProviderBadge provider={voice.provider} /> : null}
           </View>
           <View style={styles.voiceMetrics}>
             <View style={styles.voiceMetric}>

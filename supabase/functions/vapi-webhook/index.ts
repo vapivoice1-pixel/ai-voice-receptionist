@@ -386,7 +386,7 @@ function callTime(message: Record<string, any>): Date {
 async function loadSettings(): Promise<Record<string, any> | null> {
   const { data, error } = await supabase
     .from('agent_settings')
-    .select('business_name, business_hours, owner_phone, telnyx_number, missed_call_sms, inbound_config')
+    .select('business_name, business_hours, owner_phone, telnyx_number, missed_call_sms, inbound_config, expo_push_token')
     .eq('id', SETTINGS_ID)
     .maybeSingle();
   if (error) {
@@ -402,6 +402,60 @@ function smsEnabled(settings: Record<string, any> | null): boolean {
   if (typeof fromConfig === 'boolean') return fromConfig;
   if (typeof settings?.missed_call_sms === 'boolean') return settings.missed_call_sms;
   return true;
+}
+
+const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+
+function isExpoPushToken(t: unknown): t is string {
+  return typeof t === 'string' && /^Expo(nent)?PushToken\[.+\]$/.test(t);
+}
+
+/**
+ * Expo push notification to the owner's phone. Skips quietly when no token is
+ * saved; never throws. A DeviceNotRegistered reply clears the stale token so the
+ * app registers a fresh one on its next launch.
+ */
+async function sendPush(
+  settings: Record<string, any> | null,
+  notification: { title: string; body: string; data?: Record<string, unknown> }
+) {
+  const token = settings?.expo_push_token;
+  if (!isExpoPushToken(token)) return;
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    const access = Deno.env.get('EXPO_ACCESS_TOKEN');
+    if (access) headers.Authorization = `Bearer ${access}`;
+
+    const res = await fetch(EXPO_PUSH_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        to: token,
+        sound: 'default',
+        priority: 'high',
+        channelId: 'calls',
+        ...notification,
+      }),
+    });
+    if (!res.ok) {
+      console.error('Expo push failed:', res.status, await res.text());
+      return;
+    }
+    const body = (await res.json().catch(() => null)) as {
+      data?: { status?: string; message?: string; details?: { error?: string } };
+    } | null;
+    if (body?.data?.status === 'error') {
+      console.error('Expo push rejected:', body.data.message);
+      if (body.data.details?.error === 'DeviceNotRegistered') {
+        await supabase.from('agent_settings').update({ expo_push_token: null }).eq('id', SETTINGS_ID);
+      }
+    }
+  } catch (err) {
+    console.error('Expo push error:', err);
+  }
 }
 
 async function alertOwner(settings: Record<string, any> | null, text: string) {
@@ -449,6 +503,13 @@ async function recordBypass(
       settings,
       `Call from ${callerNumber} was not taken by the AI (${decision.short}). It's logged in your Inbox.`
     )
+  );
+  background(
+    sendPush(settings, {
+      title: 'Call not taken by the AI',
+      body: `${callerNumber} called (${decision.short}). It's logged in your Inbox.`,
+      data: { type: 'missed_call', callId: callId ?? null },
+    })
   );
 }
 
@@ -579,6 +640,19 @@ Deno.serve(async (req: Request) => {
           { onConflict: 'call_id' }
         );
         if (error) throw error;
+
+        if (message.call?.type === 'inboundPhoneCall') {
+          const callerNumber = extractCallerNumber(message);
+          background(
+            loadSettings().then((s) =>
+              sendPush(s, {
+                title: 'Incoming call',
+                body: `${callerNumber} is calling. Your AI receptionist picked up.`,
+                data: { type: 'incoming_call', callId },
+              })
+            )
+          );
+        }
       } else if (status === 'ended' || status === 'completed') {
         // Don't overwrite the record of a call routing already turned away.
         if (await isBypassedCall(callId)) {
@@ -658,6 +732,9 @@ Deno.serve(async (req: Request) => {
         .upsert(callRow, { onConflict: 'call_id' });
       if (callError) throw callError;
 
+      const isInbound = call.type !== 'outboundPhoneCall';
+      const settings = await loadSettings();
+
       // Save appointment if the AI booked one
       const summaryData = (analysis.summaryData ?? {}) as Record<string, any>;
       const structured = (summaryData.structuredData ?? {}) as Record<string, any>;
@@ -674,15 +751,33 @@ Deno.serve(async (req: Request) => {
             starts_at: startsAt.toISOString(),
             status: 'Confirmed',
           });
-          if (apptError) console.error('Appointment insert failed:', apptError);
+          if (apptError) {
+            console.error('Appointment insert failed:', apptError);
+          } else {
+            const who =
+              structured.customer_name ?? structured.customerName ?? callRow.caller_name ?? callRow.caller_number;
+            const when = startsAt.toLocaleString('en-US', {
+              timeZone: resolveRouting(settings?.inbound_config ?? {}).timezone,
+              weekday: 'short',
+              month: 'short',
+              day: 'numeric',
+              hour: 'numeric',
+              minute: '2-digit',
+            });
+            background(
+              sendPush(settings, {
+                title: 'Appointment booked',
+                body: `${who} · ${structured.service ?? structured.reason ?? 'Appointment'} · ${when}`,
+                data: { type: 'appointment_booked', callId },
+              })
+            );
+          }
         }
       }
 
       // Telnyx SMS alert to the owner. Missed and urgent calls always qualify; in
       // Missed / Overflow Only every AI-handled inbound call is, by definition, a
       // call the owner didn't answer, so each one gets the missed-call text too.
-      const isInbound = call.type !== 'outboundPhoneCall';
-      const settings = await loadSettings();
       const overflowCall =
         isInbound && resolveRouting(settings?.inbound_config ?? {}).mode === 'missed_overflow';
 
@@ -692,6 +787,19 @@ Deno.serve(async (req: Request) => {
             ? `URGENT call from ${callRow.caller_number}: ${summary || 'See app for details.'}`
             : `Missed call from ${callRow.caller_number}. ${summary || 'AI agent took a message.'}`;
         await alertOwner(settings, alertText);
+      }
+
+      // Push: missed / overflow / after-hours inbound calls.
+      const afterHoursCall =
+        isInbound && resolveRouting(settings?.inbound_config ?? {}).mode === 'after_hours';
+      if (missed || overflowCall || afterHoursCall) {
+        background(
+          sendPush(settings, {
+            title: missed ? 'Missed call' : afterHoursCall ? 'After-hours call' : 'Overflow call',
+            body: `${callRow.caller_number}: ${summary || 'The AI took a message. See your Inbox.'}`,
+            data: { type: missed ? 'missed_call' : 'after_hours_call', callId },
+          })
+        );
       }
 
       return json({ ok: true, handled: 'end-of-call-report', intent, missed, overflow: overflowCall });

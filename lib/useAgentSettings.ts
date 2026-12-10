@@ -75,6 +75,7 @@ function blankSettings(): AgentSettings {
     knowledge_notes: '',
     knowledge_files: [],
     voice_instructions: '',
+    expo_push_token: null,
     updated_at: new Date().toISOString(),
   };
 }

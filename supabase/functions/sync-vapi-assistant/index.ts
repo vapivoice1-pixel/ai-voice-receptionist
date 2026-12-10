@@ -325,21 +325,28 @@ function buildVoice(cfg: any, language: VoiceLanguage): Record<string, unknown> 
 }
 
 /**
- * Vapi's backgroundSound accepts "off", "office", or a URL to an audio file. "cafe"
- * has no built-in value, so it needs VAPI_CAFE_SOUND_URL; without it we fall back
- * to "office" and say so instead of sending a value Vapi would reject.
+ * Vapi's backgroundSound accepts "off", "office", or a URL to an audio file.
+ *   off / office  -> sent as is
+ *   default       -> "office", which is Vapi's own default for phone calls. It is
+ *                    sent explicitly because PATCH leaves an omitted field alone,
+ *                    so omitting it could not undo an earlier Off or Custom.
+ *   custom        -> the https URL from background_sound_url; if it is missing or
+ *                    not https we fall back to the default and warn instead of
+ *                    sending a value Vapi would reject
  */
-function buildBackgroundSound(raw: unknown): { value: string; warning?: string } {
-  if (raw === 'office') return { value: 'office' };
-  if (raw === 'cafe') {
-    const url = Deno.env.get('VAPI_CAFE_SOUND_URL');
-    if (url) return { value: url };
+function buildBackgroundSound(raw: unknown, url: unknown): { value: string; label: string; warning?: string } {
+  if (raw === 'off') return { value: 'off', label: 'off' };
+  if (raw === 'office') return { value: 'office', label: 'office' };
+  if (raw === 'custom') {
+    const u = typeof url === 'string' ? url.trim() : '';
+    if (/^https:\/\/\S+$/i.test(u)) return { value: u, label: 'custom' };
     return {
       value: 'office',
-      warning: 'Cafe background sound needs the VAPI_CAFE_SOUND_URL secret; using Office instead.',
+      label: 'default',
+      warning: 'Custom background sound needs an https:// audio URL; using the Vapi default instead.',
     };
   }
-  return { value: 'off' };
+  return { value: 'office', label: 'default' };
 }
 
 function languagePromptLine(language: VoiceLanguage): string {
@@ -418,7 +425,7 @@ Deno.serve(async (req) => {
       const variableNames: string[] = (cfg.variables ?? []).map((v: any) => v.key);
       const language = resolveLanguage(cfg.voice_language);
       const voice = buildVoice(cfg, language);
-      const background = buildBackgroundSound(cfg.background_sound);
+      const background = buildBackgroundSound(cfg.background_sound, cfg.background_sound_url);
       const warnings: string[] = background.warning ? [background.warning] : [];
       const assistant: Record<string, unknown> = {
         name: `${businessName} — ${wrapper === 'inbound' ? 'Inbound Receptionist' : 'Outbound Agent'}`,
@@ -523,7 +530,7 @@ Deno.serve(async (req) => {
         voiceId: voice.voiceId,
         speed: voice.speed ?? null,
         language,
-        backgroundSound: background.value === 'off' || background.value === 'office' ? background.value : 'cafe',
+        backgroundSound: background.label,
       };
 
       const existingId: string | undefined = cfg.assistant_id;
