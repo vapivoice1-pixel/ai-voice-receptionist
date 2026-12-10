@@ -13,6 +13,10 @@ export interface WrapperConfig {
   preset_package: string;
   voice_provider: string | null;
   voice_id: string | null;
+  // voice tuning (set from the Voice Picker)
+  voice_speed?: number;
+  voice_language?: 'en' | 'es' | 'multi';
+  background_sound?: 'off' | 'office' | 'cafe';
   transcriber_provider: string | null;
   transcriber_model: string | null;
   llm_provider: string | null;

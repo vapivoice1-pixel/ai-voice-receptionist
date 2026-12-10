@@ -267,6 +267,91 @@ function routingPromptLine(r: ResolvedRouting): string {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Voice settings (Voice Picker): provider, voiceId, speed, language, background.
+// ---------------------------------------------------------------------------
+type VoiceLanguage = 'en' | 'es' | 'multi';
+
+const DEFAULT_VOICE_PROVIDER = 'vapi';
+const DEFAULT_VOICE_ID = 'Clara';
+const LEGACY_VOICE_PROVIDER = '11labs';
+const MIN_SPEED = 0.8;
+const MAX_SPEED = 1.2;
+
+const TRANSCRIBER_LANGUAGE: Record<VoiceLanguage, string> = {
+  en: 'en-US',
+  es: 'es',
+  multi: 'multi',
+};
+
+function normalizeVoiceProvider(raw: unknown): string {
+  const p = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!p) return LEGACY_VOICE_PROVIDER;
+  if (p === 'elevenlabs' || p === 'eleven_labs' || p === 'eleven-labs' || p === 'eleven labs') return '11labs';
+  return p;
+}
+
+function resolveLanguage(raw: unknown): VoiceLanguage {
+  return raw === 'es' || raw === 'multi' ? raw : 'en';
+}
+
+function resolveSpeed(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.round(Math.min(MAX_SPEED, Math.max(MIN_SPEED, n)) * 100) / 100;
+}
+
+/**
+ * Vapi voice object. Unset voice -> Vapi "Clara" (matches the app default). A bare
+ * voice_id with no provider is a legacy config and stays on ElevenLabs. Speed is
+ * only sent for providers where it is a 0.8-1.2 multiplier (vapi, 11labs).
+ */
+function buildVoice(cfg: any, language: VoiceLanguage): Record<string, unknown> {
+  const rawId = typeof cfg?.voice_id === 'string' ? cfg.voice_id.trim() : '';
+  const provider = rawId ? normalizeVoiceProvider(cfg?.voice_provider) : DEFAULT_VOICE_PROVIDER;
+  const voice: Record<string, unknown> = {
+    provider,
+    voiceId: rawId || DEFAULT_VOICE_ID,
+  };
+  if (provider === 'vapi' || provider === '11labs') {
+    voice.speed = resolveSpeed(cfg?.voice_speed);
+  }
+  // The default ElevenLabs model is English-first; use the multilingual-capable one
+  // whenever the agent is not English-only.
+  if (provider === '11labs' && language !== 'en') {
+    voice.model = 'eleven_turbo_v2_5';
+  }
+  return voice;
+}
+
+/**
+ * Vapi's backgroundSound accepts "off", "office", or a URL to an audio file. "cafe"
+ * has no built-in value, so it needs VAPI_CAFE_SOUND_URL; without it we fall back
+ * to "office" and say so instead of sending a value Vapi would reject.
+ */
+function buildBackgroundSound(raw: unknown): { value: string; warning?: string } {
+  if (raw === 'office') return { value: 'office' };
+  if (raw === 'cafe') {
+    const url = Deno.env.get('VAPI_CAFE_SOUND_URL');
+    if (url) return { value: url };
+    return {
+      value: 'office',
+      warning: 'Cafe background sound needs the VAPI_CAFE_SOUND_URL secret; using Office instead.',
+    };
+  }
+  return { value: 'off' };
+}
+
+function languagePromptLine(language: VoiceLanguage): string {
+  if (language === 'es') {
+    return 'Language: speak Spanish with every caller, using natural, polite phrasing.';
+  }
+  if (language === 'multi') {
+    return 'Language: callers may speak English or Spanish. Reply in the language the caller uses and switch if they switch.';
+  }
+  return '';
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 200, headers: corsHeaders });
 
@@ -331,19 +416,21 @@ Deno.serve(async (req) => {
       const waitsForUser = s.speaks_first === false || s.speaks_first === 'assistant-waits-for-user';
 
       const variableNames: string[] = (cfg.variables ?? []).map((v: any) => v.key);
+      const language = resolveLanguage(cfg.voice_language);
+      const voice = buildVoice(cfg, language);
+      const background = buildBackgroundSound(cfg.background_sound);
+      const warnings: string[] = background.warning ? [background.warning] : [];
       const assistant: Record<string, unknown> = {
         name: `${businessName} — ${wrapper === 'inbound' ? 'Inbound Receptionist' : 'Outbound Agent'}`,
         firstMessage: greeting,
         firstMessageMode: waitsForUser ? 'assistant-waits-for-user' : 'assistant-speaks-first',
         firstMessageInterruptionsEnabled: s.first_message_interruptions_enabled ?? true,
-        voice: {
-          provider: cfg.voice_provider || '11labs',
-          voiceId: cfg.voice_id || 'sarah',
-        },
+        voice,
+        backgroundSound: background.value,
         transcriber: {
           provider: cfg.transcriber_provider || 'deepgram',
           model: cfg.transcriber_model || 'nova-2',
-          language: 'en-US',
+          language: TRANSCRIBER_LANGUAGE[language],
         },
         model: {
           provider: cfg.llm_provider || 'openai',
@@ -357,6 +444,7 @@ Deno.serve(async (req) => {
                 `Business name: ${businessName}`,
                 `Business hours: ${s.business_hours || 'Not specified'}`,
                 routing ? routingPromptLine(routing) : '',
+                languagePromptLine(language),
                 wrapper === 'inbound'
                   ? `Booking rules: ${cfg.booking_rules || 'Book during business hours, 30-minute slots.'}`
                   : `This agent also places follow-up calls: confirm identity, state the reason, and keep it short.`,
@@ -430,6 +518,14 @@ Deno.serve(async (req) => {
             }
           : undefined;
 
+      const voiceInfo = {
+        provider: voice.provider,
+        voiceId: voice.voiceId,
+        speed: voice.speed ?? null,
+        language,
+        backgroundSound: background.value === 'off' || background.value === 'office' ? background.value : 'cafe',
+      };
+
       const existingId: string | undefined = cfg.assistant_id;
       const url = existingId
         ? `https://api.vapi.ai/assistant/${existingId}`
@@ -459,9 +555,16 @@ Deno.serve(async (req) => {
         .update(wrapper === 'inbound' ? { inbound_config: cfg } : { outbound_config: cfg })
         .eq('id', SETTINGS_ID);
       if (updateErr) {
-        results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo, warning: updateErr.message };
+        results[wrapper] = {
+          ok: true,
+          assistant_id: vapiData.id,
+          routing: routingInfo,
+          voice: voiceInfo,
+          warnings,
+          warning: updateErr.message,
+        };
       } else {
-        results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo };
+        results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo, voice: voiceInfo, warnings };
       }
     }
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -16,10 +17,12 @@ import {
   Bot,
   CalendarClock,
   Check,
+  ChevronRight,
   Clock,
   Globe,
   Library,
   MessageSquare,
+  Mic,
   Minus,
   Moon,
   Phone,
@@ -31,8 +34,8 @@ import {
   Save,
   Star,
   Timer,
-  Volume2,
   X,
+  Zap,
 } from 'lucide-react-native';
 import { colors, font, radius, spacing } from '@/lib/theme';
 import { supabase } from '@/lib/supabase';
@@ -41,9 +44,13 @@ import {
   defaultWrapperConfig,
 } from '@/lib/useAgentSettings';
 import { CARRIERS, PRESET_PACKAGES, type DynamicVariable } from '@/lib/presets';
-import { VOICE_PREVIEWS } from '@/lib/presets';
-import { useVoicePreview } from '@/lib/wizard';
 import { RetryBanner } from '@/components/RetryBanner';
+import {
+  VoicePickerModal,
+  findVoice,
+  voiceSelectionToConfig,
+  type VoiceSelection,
+} from '@/components/VoicePickerModal';
 import type { IndustryTemplate } from '@/lib/industryTemplates';
 import type { WrapperConfig } from '@/lib/types';
 import { TemplateLibraryModal } from './template-library';
@@ -478,41 +485,109 @@ function TimeZoneField({
   );
 }
 
-function PresetSelector({
+function VoiceCard({
+  provider,
+  voiceId,
+  onChange,
+}: {
+  provider: string | null | undefined;
+  voiceId: string | null | undefined;
+  onChange: () => void;
+}) {
+  const voice = findVoice(provider, voiceId);
+  // Unset voice resolves to Clara; a custom/cloned id keeps showing its id.
+  const name = voice ? voice.name : (voiceId ?? '').trim() || 'Clara';
+  return (
+    <View style={styles.voiceCard}>
+      <View style={styles.voiceCardTop}>
+        <View style={styles.voiceAvatar}>
+          <Mic color={colors.accent} size={18} />
+        </View>
+        <View style={styles.flex}>
+          <View style={styles.voiceNameRow}>
+            <Text style={styles.voiceName} numberOfLines={1}>
+              {name}
+            </Text>
+            <View style={styles.versionBadge}>
+              <Text style={styles.versionBadgeText}>v2 · Latest</Text>
+            </View>
+          </View>
+          <View style={styles.voiceMetrics}>
+            <View style={styles.voiceMetric}>
+              <Zap color={colors.amber} size={12} />
+              <Text style={styles.voiceMetricText}>
+                {voice ? `${voice.latencyMs} ms latency` : 'Latency n/a'}
+              </Text>
+            </View>
+            <View style={styles.voiceMetric}>
+              <Star color={colors.accent} size={12} />
+              <Text style={styles.voiceMetricText}>
+                {voice ? `${voice.humanness.toFixed(1)} humanness` : 'Humanness n/a'}
+              </Text>
+            </View>
+          </View>
+        </View>
+      </View>
+      <Pressable
+        onPress={onChange}
+        accessibilityRole="button"
+        accessibilityLabel="Change voice"
+        style={({ pressed }) => [styles.changeVoiceBtn, pressed && styles.pressed]}
+      >
+        <Text style={styles.changeVoiceText}>Change Voice</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function PresetSheet({
+  visible,
   selected,
   onSelect,
+  onClose,
 }: {
+  visible: boolean;
   selected: string;
   onSelect: (id: string) => void;
+  onClose: () => void;
 }) {
-  const { playing, playPreview } = useVoicePreview();
   return (
-    <View style={{ gap: 8 }}>
-      {PRESET_PACKAGES.map((p) => (
-        <View
-          key={p.id}
-          style={[styles.presetCard, selected === p.id && styles.cardActive]}
-        >
-          <Pressable onPress={() => onSelect(p.id)} style={styles.flex}>
-            <Text style={styles.presetName}>{p.name}</Text>
-            <Text style={styles.presetTagline}>{p.tagline}</Text>
-            <Text style={styles.presetSpecs}>
-              {p.voiceProvider} voice · {p.transcriberProvider} {p.transcriberModel} · {p.llmModel}
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => playPreview(p.id)}
-            style={({ pressed }) => [styles.previewBtn, pressed && styles.pressed]}
-          >
-            {playing === p.id ? (
-              <ActivityIndicator size="small" color={colors.accent} />
-            ) : (
-              <Volume2 color={colors.accent} size={15} />
-            )}
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <Pressable style={styles.sheetBackdrop} onPress={onClose} accessibilityLabel="Close preset picker" />
+      <View style={styles.sheet}>
+        <View style={styles.sheetHeader}>
+          <Text style={styles.sheetTitle}>Preset Package</Text>
+          <Pressable onPress={onClose} hitSlop={10} accessibilityLabel="Close">
+            <X color={colors.textDim} size={18} />
           </Pressable>
         </View>
-      ))}
-    </View>
+        <Text style={styles.sheetNote}>
+          A preset sets the voice, speech recognition and AI model together. You can still change the
+          voice afterwards with Change Voice.
+        </Text>
+        {PRESET_PACKAGES.map((p) => {
+          const on = p.id === selected;
+          return (
+            <Pressable
+              key={p.id}
+              onPress={() => {
+                onSelect(p.id);
+                onClose();
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: on }}
+              style={({ pressed }) => [styles.sheetRow, on && styles.sheetRowOn, pressed && styles.pressed]}
+            >
+              <View style={styles.flex}>
+                <Text style={styles.sheetRowName}>{p.name}</Text>
+                <Text style={styles.sheetRowTag}>{p.tagline}</Text>
+              </View>
+              {on ? <Check color={colors.accent} size={16} /> : null}
+            </Pressable>
+          );
+        })}
+      </View>
+    </Modal>
   );
 }
 
@@ -525,7 +600,8 @@ export default function AgentSetupScreen() {
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
-  const [voiceIdOverride, setVoiceIdOverride] = useState('');
+  const [voicePickerVisible, setVoicePickerVisible] = useState(false);
+  const [presetSheetVisible, setPresetSheetVisible] = useState(false);
 
   // Re-seed the form only when the stored wrapper config actually changes (or the
   // wrapper tab switches). Typing in shared fields (business name, phone…) updates
@@ -541,7 +617,6 @@ export default function AgentSetupScreen() {
     const stored = wrapper === 'inbound' ? settings.inbound_config : settings.outbound_config;
     const merged = { ...defaultWrapperConfig(wrapper, settings.preset_package), ...(stored ?? {}) };
     setConfig(wrapper === 'inbound' ? normalizeRouting(merged) : merged);
-    setVoiceIdOverride('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasSettings, storedWrapperJson, storedPreset, wrapper]);
 
@@ -566,29 +641,38 @@ export default function AgentSetupScreen() {
     });
   }, []);
 
-  const runInboundSync = async (): Promise<string | null> => {
+  /**
+   * Pushes the saved config to Vapi. Resolves with a problem description (or null
+   * when everything synced) plus any non-fatal notes from the edge function.
+   */
+  const runSync = async (
+    syncMode: 'inbound' | 'outbound' | 'both'
+  ): Promise<{ problem: string | null; notes: string[] }> => {
+    type Result = { ok?: boolean; error?: string; warnings?: string[] };
+    type SyncBody = { error?: string; results?: { inbound?: Result; outbound?: Result } };
     try {
       const { data, error: fnError } = await supabase.functions.invoke('sync-vapi-assistant', {
-        body: { mode: 'inbound' },
+        body: { mode: syncMode },
       });
       if (fnError) {
         let detail = fnError.message;
         const ctx = (fnError as { context?: Response }).context;
         if (ctx && typeof ctx.json === 'function') {
-          const body = (await ctx.json().catch(() => null)) as {
-            error?: string;
-            results?: { inbound?: { error?: string } };
-          } | null;
-          detail = body?.results?.inbound?.error ?? body?.error ?? detail;
+          const body = (await ctx.json().catch(() => null)) as SyncBody | null;
+          detail = body?.results?.inbound?.error ?? body?.results?.outbound?.error ?? body?.error ?? detail;
         }
-        return detail;
+        return { problem: detail, notes: [] };
       }
-      const inbound = (data as { results?: { inbound?: { ok?: boolean; error?: string } } } | null)
-        ?.results?.inbound;
-      if (inbound && inbound.ok === false) return inbound.error ?? 'Vapi sync failed';
-      return null;
+      const results = (data as SyncBody | null)?.results;
+      const notes: string[] = [];
+      for (const r of [results?.inbound, results?.outbound]) {
+        if (r?.warnings) notes.push(...r.warnings);
+      }
+      const failed = [results?.inbound, results?.outbound].find((r) => r && r.ok === false);
+      if (failed) return { problem: failed.error ?? 'Vapi sync failed', notes };
+      return { problem: null, notes };
     } catch (err) {
-      return err instanceof Error ? err.message : 'Vapi sync unreachable';
+      return { problem: err instanceof Error ? err.message : 'Vapi sync unreachable', notes: [] };
     }
   };
 
@@ -622,8 +706,8 @@ export default function AgentSetupScreen() {
     // Routing rules live in the DB and are enforced per call by the webhook. Re-sync
     // the Vapi assistant too so its prompt knows the mode. Failure is non-fatal.
     if (wrapper === 'inbound' && routingChanged) {
-      const warning = await runInboundSync();
-      if (warning) setSyncWarning(`Saved, but the Vapi assistant sync failed: ${warning}`);
+      const { problem } = await runSync('inbound');
+      if (problem) setSyncWarning(`Saved, but the Vapi assistant sync failed: ${problem}`);
     }
 
     setSaving(false);
@@ -646,6 +730,8 @@ export default function AgentSetupScreen() {
     await saveSettings({ onboarding_completed: false });
   };
 
+  // A preset sets voice + transcriber + LLM together (reset to the preset's voice).
+  // Tuning (speed, language, background) is kept. Persisted by the Save button.
   const applyPreset = (presetId: string) => {
     const preset = PRESET_PACKAGES.find((p) => p.id === presetId) ?? PRESET_PACKAGES[0];
     setConfig((c) => ({
@@ -658,7 +744,42 @@ export default function AgentSetupScreen() {
       llm_provider: preset.llmProvider,
       llm_model: preset.llmModel,
     }));
-    setVoiceIdOverride('');
+  };
+
+  /**
+   * Voice Picker "Apply": saves the voice fields (with the form's current edits for
+   * this wrapper, so nothing typed is lost when the stored config re-seeds the
+   * form), optionally mirrors them onto the other wrapper, then syncs Vapi.
+   * Resolves with an error message to keep the picker open, or null on success.
+   */
+  const applyVoice = async (selection: VoiceSelection, applyToBoth: boolean): Promise<string | null> => {
+    setSaveError(null);
+    setSyncWarning(null);
+    const voiceFields = voiceSelectionToConfig(selection);
+
+    let toSave: Partial<WrapperConfig> = { ...config, ...voiceFields };
+    if (wrapper === 'inbound') {
+      const problem = validateRouting(toSave);
+      if (problem) return `Fix call routing first: ${problem}`;
+      toSave = normalizeRouting(toSave);
+    }
+
+    const { error: saveErr } = await saveWrapperConfig(wrapper, toSave);
+    if (saveErr) return saveErr;
+
+    if (applyToBoth) {
+      const other: WrapperType = wrapper === 'inbound' ? 'outbound' : 'inbound';
+      const { error: otherErr } = await saveWrapperConfig(other, voiceFields);
+      if (otherErr) return `Saved ${wrapper}, but ${other} failed: ${otherErr}`;
+    }
+
+    const { problem, notes } = await runSync(applyToBoth ? 'both' : wrapper);
+    if (problem) {
+      setSyncWarning(`Voice saved, but the Vapi assistant sync failed: ${problem}`);
+    } else if (notes.length > 0) {
+      setSyncWarning(`Voice synced. ${notes.join(' ')}`);
+    }
+    return null;
   };
 
   if (loading && !settings) {
@@ -761,21 +882,27 @@ export default function AgentSetupScreen() {
             />
           </Section>
 
-          {/* Preset packages */}
-          <Section title="Quick Preset Package">
-            <PresetSelector selected={config.preset_package ?? 'balanced_pro'} onSelect={applyPreset} />
-            <Text style={styles.fieldLabel}>Custom / Cloned Voice ID (optional)</Text>
-            <TextInput
-              style={styles.input}
-              value={voiceIdOverride || config.voice_id || ''}
-              onChangeText={(v) => {
-                setVoiceIdOverride(v);
-                set('voice_id', v);
-              }}
-              placeholder="e.g. elevenlabs custom voice id"
-              placeholderTextColor={colors.textDim}
-              autoCapitalize="none"
+          {/* Active voice */}
+          <Section title="Voice">
+            <VoiceCard
+              provider={config.voice_provider}
+              voiceId={config.voice_id}
+              onChange={() => setVoicePickerVisible(true)}
             />
+            <Pressable
+              onPress={() => setPresetSheetVisible(true)}
+              accessibilityRole="button"
+              style={({ pressed }) => [styles.presetRow, pressed && styles.pressed]}
+            >
+              <View style={styles.flex}>
+                <Text style={styles.presetRowLabel}>Preset Package</Text>
+                <Text style={styles.presetRowValue}>
+                  {PRESET_PACKAGES.find((p) => p.id === (config.preset_package ?? 'balanced_pro'))?.name ??
+                    'Balanced Pro'}
+                </Text>
+              </View>
+              <ChevronRight color={colors.textDim} size={18} />
+            </Pressable>
           </Section>
 
           {/* Identity & greeting */}
@@ -1074,6 +1201,19 @@ export default function AgentSetupScreen() {
           onUse={applyTemplate}
           initialType={wrapper}
         />
+        <PresetSheet
+          visible={presetSheetVisible}
+          selected={config.preset_package ?? 'balanced_pro'}
+          onSelect={applyPreset}
+          onClose={() => setPresetSheetVisible(false)}
+        />
+        <VoicePickerModal
+          visible={voicePickerVisible}
+          onClose={() => setVoicePickerVisible(false)}
+          current={config}
+          wrapper={wrapper}
+          onApply={applyVoice}
+        />
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -1178,29 +1318,87 @@ const styles = StyleSheet.create({
   },
   toggleLabel: { color: colors.text, fontFamily: font.semiBold, fontSize: 14 },
   toggleSub: { color: colors.textDim, fontFamily: font.medium, fontSize: 12, marginTop: 2 },
-  presetCard: {
+  voiceCard: {
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: spacing.md,
+  },
+  voiceCardTop: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+  voiceAvatar: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(34,211,238,0.1)',
+    borderWidth: 1,
+    borderColor: colors.accentDim,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  voiceName: { color: colors.text, fontFamily: font.bold, fontSize: 17, flexShrink: 1 },
+  versionBadge: {
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.accentDim,
+    backgroundColor: 'rgba(34,211,238,0.1)',
+  },
+  versionBadgeText: { color: colors.accent, fontFamily: font.semiBold, fontSize: 10 },
+  voiceMetrics: { flexDirection: 'row', gap: 14, marginTop: 5 },
+  voiceMetric: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  voiceMetricText: { color: colors.textDim, fontFamily: font.medium, fontSize: 12 },
+  changeVoiceBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: colors.accentDim,
+    borderRadius: radius.sm,
+    paddingVertical: 10,
+  },
+  changeVoiceText: { color: colors.accent, fontFamily: font.semiBold, fontSize: 13 },
+  presetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: spacing.sm,
+    paddingVertical: 10,
+    paddingHorizontal: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceAlt,
+  },
+  presetRowLabel: { color: colors.textDim, fontFamily: font.semiBold, fontSize: 11 },
+  presetRowValue: { color: colors.text, fontFamily: font.semiBold, fontSize: 14, marginTop: 1 },
+  sheetBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)' },
+  sheet: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.lg,
+    paddingBottom: spacing.xxl,
+    gap: 8,
+  },
+  sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sheetTitle: { color: colors.text, fontFamily: font.bold, fontSize: 18 },
+  sheetNote: { color: colors.textDim, fontFamily: font.medium, fontSize: 12, marginBottom: 4 },
+  sheetRow: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.sm,
-    padding: spacing.sm,
+    borderRadius: radius.md,
+    padding: spacing.md,
   },
-  cardActive: { borderColor: colors.accent },
-  presetName: { color: colors.text, fontFamily: font.semiBold, fontSize: 13 },
-  presetTagline: { color: colors.textDim, fontFamily: font.medium, fontSize: 11, marginTop: 1 },
-  presetSpecs: { color: colors.accent, fontFamily: font.semiBold, fontSize: 10, marginTop: 2 },
-  previewBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: colors.accentDim,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 8,
-  },
+  sheetRowOn: { borderColor: colors.accent },
+  sheetRowName: { color: colors.text, fontFamily: font.semiBold, fontSize: 14 },
+  sheetRowTag: { color: colors.textDim, fontFamily: font.medium, fontSize: 12, marginTop: 2 },
   vmBox: {
     backgroundColor: colors.surfaceAlt,
     borderRadius: radius.sm,
