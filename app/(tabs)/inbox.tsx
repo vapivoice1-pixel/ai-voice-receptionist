@@ -10,8 +10,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Sound } from 'expo-av/build/Audio';
-import * as AudioNS from 'expo-av/build/Audio';
+import { getAudio, type PlaybackSound } from '@/lib/audio';
 import { Linking } from 'react-native';
 import {
   Calendar as CalendarIcon,
@@ -96,7 +95,7 @@ function CallRow({ call, onPress }: { call: Call; onPress: () => void }) {
 }
 
 function AudioPlayer({ url }: { url: string }) {
-  const [sound, setSound] = useState<Sound | null>(null);
+  const [sound, setSound] = useState<PlaybackSound | null>(null);
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
@@ -121,8 +120,10 @@ function AudioPlayer({ url }: { url: string }) {
         return;
       }
       setLoading(true);
-      await AudioNS.setAudioModeAsync({ playsInSilentModeIOS: true });
-      const { sound: s } = await Sound.createAsync(
+      const Audio = getAudio();
+      if (!Audio) throw new Error('Audio playback is not available in this app build');
+      await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+      const { sound: s } = await Audio.Sound.createAsync(
         { uri: url },
         { shouldPlay: true },
         (status) => {

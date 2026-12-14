@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Speech from 'expo-speech';
-import { Audio } from 'expo-av';
+import { getAudio, type PlaybackSound } from '@/lib/audio';
 import {
   Check,
   ChevronDown,
@@ -302,13 +302,16 @@ function sampleText(language: VoiceLanguage): string {
     : 'Hi, thanks for calling! How can I help you today?';
 }
 
-type PlaybackSound = InstanceType<typeof Audio.Sound>;
-
 function loadSound(
   url: string,
   onStatus: (s: { isLoaded: boolean; didJustFinish?: boolean }) => void
 ): Promise<PlaybackSound> {
   return new Promise<PlaybackSound>((resolve, reject) => {
+    const Audio = getAudio();
+    if (!Audio) {
+      reject(new Error('Audio playback is not available in this app build'));
+      return;
+    }
     let settled = false;
     const timer = setTimeout(() => {
       settled = true;
@@ -390,7 +393,7 @@ function useVoiceSample() {
       const url = previewUrlFor(voice);
       if (url) {
         try {
-          await Audio.setAudioModeAsync({ playsInSilentModeIOS: true }).catch(() => undefined);
+          await getAudio()?.setAudioModeAsync({ playsInSilentModeIOS: true }).catch(() => undefined);
           const sound = await loadSound(url, (status) => {
             if (status.isLoaded && status.didJustFinish && alive()) void stop();
           });
