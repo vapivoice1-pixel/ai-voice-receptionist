@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS agent_settings (
   knowledge_notes text,
   knowledge_files jsonb NOT NULL DEFAULT '[]'::jsonb,
   voice_instructions text,
+  expo_push_token text,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 

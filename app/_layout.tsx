@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useFrameworkReady } from '@/hooks/useFrameworkReady';
 import { colors } from '@/lib/theme';
 import { useAgentSettings } from '@/lib/useAgentSettings';
+import { usePushRegistration } from '@/lib/push';
 import {
   useFonts,
   Inter_400Regular,
@@ -23,7 +24,8 @@ export default function RootLayout() {
     Inter_700Bold,
   });
 
-  const { settings, loading } = useAgentSettings();
+  const { settings, loading, saveSettings } = useAgentSettings();
+  usePushRegistration(settings, saveSettings);
   const pathname = usePathname();
 
   useEffect(() => {

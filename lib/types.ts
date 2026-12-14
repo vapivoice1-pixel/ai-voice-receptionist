@@ -16,7 +16,9 @@ export interface WrapperConfig {
   // voice tuning (set from the Voice Picker)
   voice_speed?: number;
   voice_language?: 'en' | 'es' | 'multi';
-  background_sound?: 'off' | 'office' | 'cafe';
+  background_sound?: 'off' | 'office' | 'default' | 'custom';
+  /** https URL of an audio file, used when background_sound is 'custom'. */
+  background_sound_url?: string;
   transcriber_provider: string | null;
   transcriber_model: string | null;
   llm_provider: string | null;
@@ -69,6 +71,8 @@ export interface AgentSettings {
   knowledge_notes: string | null;
   knowledge_files: KnowledgeFile[];
   voice_instructions: string | null;
+  /** Expo push token of the owner's device (set by the app, read by vapi-webhook). */
+  expo_push_token: string | null;
   updated_at: string;
 }
 
