@@ -280,26 +280,36 @@ export default function OnboardingScreen() {
     if (vapiErr) console.warn('settings refetch failed:', vapiErr.message);
 
     try {
-      const response = await fetch(
-        `${process.env.EXPO_PUBLIC_SUPABASE_URL ?? 'https://mwirzvkhqyjzamvnqxah.supabase.co'}/functions/v1/sync-vapi-assistant`,
+      const { data: syncData, error: syncError } = await supabase.functions.invoke(
+        'sync-vapi-assistant',
         {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: {
             mode: 'both',
             business_name: businessName.trim(),
             greeting: greetingLine,
             system_prompt: systemPrompt,
             preset_package: preset.id,
-          }),
+          },
         }
       );
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: string } | null;
-        console.warn('Vapi sync failed:', body?.error ?? response.status);
+
+      const payloadError =
+        syncData && typeof syncData === 'object' && 'error' in syncData
+          ? String((syncData as { error?: unknown }).error ?? '')
+          : '';
+
+      if (syncError || payloadError) {
+        const rawMsg = payloadError || syncError?.message || 'Sync failed';
+        const isHtmlOrLong = rawMsg.includes('<') || rawMsg.length > 140;
+        const friendlyMsg = isHtmlOrLong
+          ? "Saved locally, but couldn't reach the sync server. Try again from Agent Setup."
+          : `Saved locally, but Vapi sync had an issue: ${rawMsg}`;
+        console.warn('Vapi sync failed:', rawMsg);
+        setLaunchError(friendlyMsg);
       }
     } catch (err) {
       console.warn('Vapi sync unreachable:', err instanceof Error ? err.message : err);
+      setLaunchError("Saved locally, but can't reach the server, try again.");
     }
 
     setLaunching(false);
