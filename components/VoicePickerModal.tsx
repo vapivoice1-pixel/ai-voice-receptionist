@@ -37,7 +37,7 @@ import type { WrapperConfig } from '@/lib/types';
 // ---------------------------------------------------------------------------
 export type VoiceProvider = 'vapi' | '11labs';
 export type VoiceLanguage = 'en' | 'es' | 'multi';
-export type BackgroundSound = 'off' | 'office' | 'cafe';
+export type BackgroundSound = 'off' | 'office' | 'default' | 'custom';
 export type LatencyTier = 'ultra' | 'low' | 'medium';
 
 const LATENCY_LABEL: Record<LatencyTier, string> = {
@@ -71,6 +71,8 @@ export interface VoiceSelection {
   speed: number;
   language: VoiceLanguage;
   backgroundSound: BackgroundSound;
+  /** https URL, used when backgroundSound is 'custom'. */
+  backgroundSoundUrl: string;
 }
 
 export const DEFAULT_VOICE_SPEED = 1.0;
@@ -196,7 +198,12 @@ export function voiceFromConfig(cfg: Partial<WrapperConfig>): VoiceSelection {
     speed: clampSpeed(speedRaw),
     language: cfg.voice_language === 'es' || cfg.voice_language === 'multi' ? cfg.voice_language : 'en',
     backgroundSound:
-      cfg.background_sound === 'off' || cfg.background_sound === 'cafe' ? cfg.background_sound : 'office',
+      cfg.background_sound === 'off' ||
+      cfg.background_sound === 'office' ||
+      cfg.background_sound === 'custom'
+        ? cfg.background_sound
+        : 'default',
+    backgroundSoundUrl: (cfg.background_sound_url ?? '').trim(),
   };
 }
 
@@ -207,6 +214,7 @@ export function voiceSelectionToConfig(sel: VoiceSelection): Partial<WrapperConf
     voice_speed: clampSpeed(sel.speed),
     voice_language: sel.language,
     background_sound: sel.backgroundSound,
+    background_sound_url: sel.backgroundSoundUrl.trim(),
   };
 }
 
@@ -246,7 +254,8 @@ const LANGUAGES: Array<{ id: VoiceLanguage; label: string }> = [
 const BACKGROUNDS: Array<{ id: BackgroundSound; label: string }> = [
   { id: 'off', label: 'Off' },
   { id: 'office', label: 'Office' },
-  { id: 'cafe', label: 'Cafe' },
+  { id: 'default', label: 'Default' },
+  { id: 'custom', label: 'Custom' },
 ];
 
 function matchesFilter(c: CatalogVoice, f: FilterId): boolean {
@@ -622,6 +631,11 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
 
   const apply = async () => {
     if (applying) return;
+    if (selection.backgroundSound === 'custom' && !/^https:\/\/\S+$/i.test(selection.backgroundSoundUrl.trim())) {
+      setTuningOpen(true);
+      setError('Custom background sound needs an https:// link to an audio file.');
+      return;
+    }
     setApplying(true);
     setError(null);
     await sample.stop();
@@ -644,7 +658,7 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
   };
 
   const languageLabel = LANGUAGES.find((l) => l.id === selection.language)?.label ?? 'English';
-  const backgroundLabel = BACKGROUNDS.find((b) => b.id === selection.backgroundSound)?.label ?? 'Off';
+  const backgroundLabel = BACKGROUNDS.find((b) => b.id === selection.backgroundSound)?.label ?? 'Default';
 
   return (
     <Modal
@@ -673,7 +687,7 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
             style={styles.searchInput}
             value={query}
             onChangeText={setQuery}
-            placeholder="Search name, style, provider"
+            placeholder="Search voice..."
             placeholderTextColor={colors.textDim}
             autoCapitalize="none"
             autoCorrect={false}
@@ -752,7 +766,7 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
 
           {tuningOpen ? (
             <View style={styles.tuneBody}>
-              <Text style={styles.tuneLabel}>Language</Text>
+              <Text style={styles.tuneLabel}>Primary Language</Text>
               <View style={styles.chipWrap}>
                 {LANGUAGES.map((l) => (
                   <Chip
@@ -813,10 +827,19 @@ export function VoicePickerModal({ visible, onClose, current, wrapper, onApply }
                   />
                 ))}
               </View>
-              {selection.backgroundSound === 'cafe' ? (
-                <Text style={styles.tuneHint}>
-                  Cafe plays an audio file hosted by your server. Until one is configured, calls use Office.
-                </Text>
+              {selection.backgroundSound === 'custom' ? (
+                <View style={styles.urlBox}>
+                  <TextInput
+                    style={styles.urlInput}
+                    value={selection.backgroundSoundUrl}
+                    onChangeText={(t) => setSelection((s) => ({ ...s, backgroundSoundUrl: t }))}
+                    placeholder="https://example.com/ambience.mp3"
+                    placeholderTextColor={colors.textDim}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                  />
+                </View>
               ) : null}
             </View>
           ) : null}
@@ -873,7 +896,6 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(245,158,11,0.4)',
   },
   noticeText: { color: colors.amber, fontFamily: font.medium, fontSize: 12 },
-  tuneHint: { color: colors.textDim, fontFamily: font.medium, fontSize: 12, marginTop: 6 },
   safe: { flex: 1, backgroundColor: colors.bg },
   flex: { flex: 1 },
   pressed: { opacity: 0.85 },
@@ -1002,6 +1024,15 @@ const styles = StyleSheet.create({
   },
   speedValue: { color: colors.text, fontFamily: font.bold, fontSize: 18 },
   speedHint: { color: colors.textDim, fontFamily: font.medium, fontSize: 10, marginTop: 1 },
+  urlBox: {
+    marginTop: 8,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    paddingHorizontal: spacing.md,
+  },
+  urlInput: { color: colors.text, fontFamily: font.regular, fontSize: 13, paddingVertical: 10 },
   bothRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6, gap: spacing.md },
   bothLabel: { color: colors.text, fontFamily: font.semiBold, fontSize: 13 },
   bothSub: { color: colors.textDim, fontFamily: font.medium, fontSize: 11, marginTop: 1 },
