@@ -1,3 +1,4 @@
+# Edge functions are deployed by .github/workflows/deploy-supabase-functions.yml whenever this file or supabase/functions/ changes.
 project_id = "mwirzvkhqyjzamvnqxah"
 
 [functions.vapi-webhook]

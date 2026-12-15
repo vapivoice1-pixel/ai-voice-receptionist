@@ -183,12 +183,48 @@ function PresetCards({
   );
 }
 
+/**
+ * Calls sync-vapi-assistant through the Supabase client so the anon key is sent
+ * (the function requires a JWT; a bare fetch is rejected with 401). Returns a short,
+ * human-readable error, or null on success.
+ */
+async function syncAssistant(body: Record<string, unknown>): Promise<string | null> {
+  const short = (m: string) =>
+    m.length > 200 || /<[a-z!][^>]*>/i.test(m) ? 'The server returned an error page' : m;
+  try {
+    const { data, error } = await supabase.functions.invoke('sync-vapi-assistant', { body });
+    if (error) {
+      let detail = error.message;
+      const ctx = (error as { context?: Response }).context;
+      if (ctx && typeof ctx.json === 'function') {
+        const parsed = (await ctx.json().catch(() => null)) as {
+          error?: string;
+          results?: Record<string, { error?: string }>;
+        } | null;
+        const inner = parsed?.results
+          ? Object.values(parsed.results).find((r) => r?.error)?.error
+          : undefined;
+        detail = inner ?? parsed?.error ?? detail;
+      }
+      return short(detail);
+    }
+    const results =
+      (data as { results?: Record<string, { ok?: boolean; error?: string }> } | null)?.results ?? {};
+    const failed = Object.values(results).find((r) => r && r.ok === false);
+    return failed ? short(failed.error ?? 'Vapi sync failed') : null;
+  } catch (err) {
+    return short(err instanceof Error ? err.message : 'Vapi sync unreachable');
+  }
+}
+
 export default function OnboardingScreen() {
   const router = useRouter();
   const { settings, saveSettings, saveWrapperConfig } = useAgentSettings();
   const [step, setStep] = useState(0);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   // Step 1
   const [businessName, setBusinessName] = useState(settings?.business_name ?? '');
@@ -211,6 +247,7 @@ export default function OnboardingScreen() {
   const goLive = async () => {
     setLaunching(true);
     setLaunchError(null);
+    setSyncWarning(null);
     const preset = PRESET_PACKAGES.find((p) => p.id === presetId) ?? PRESET_PACKAGES[0];
     const { greeting, systemPrompt } = synthesizePrompt({
       template,
@@ -279,38 +316,15 @@ export default function OnboardingScreen() {
     void assistant;
     if (vapiErr) console.warn('settings refetch failed:', vapiErr.message);
 
-    try {
-      const { data: syncData, error: syncError } = await supabase.functions.invoke(
-        'sync-vapi-assistant',
-        {
-          body: {
-            mode: 'both',
-            business_name: businessName.trim(),
-            greeting: greetingLine,
-            system_prompt: systemPrompt,
-            preset_package: preset.id,
-          },
-        }
-      );
-
-      const payloadError =
-        syncData && typeof syncData === 'object' && 'error' in syncData
-          ? String((syncData as { error?: unknown }).error ?? '')
-          : '';
-
-      if (syncError || payloadError) {
-        const rawMsg = payloadError || syncError?.message || 'Sync failed';
-        const isHtmlOrLong = rawMsg.includes('<') || rawMsg.length > 140;
-        const friendlyMsg = isHtmlOrLong
-          ? "Saved locally, but couldn't reach the sync server. Try again from Agent Setup."
-          : `Saved locally, but Vapi sync had an issue: ${rawMsg}`;
-        console.warn('Vapi sync failed:', rawMsg);
-        setLaunchError(friendlyMsg);
-      }
-    } catch (err) {
-      console.warn('Vapi sync unreachable:', err instanceof Error ? err.message : err);
-      setLaunchError("Saved locally, but can't reach the server, try again.");
-    }
+    const syncErr = await syncAssistant({
+      mode: 'both',
+      business_name: businessName.trim(),
+      greeting: greetingLine,
+      system_prompt: systemPrompt,
+      preset_package: preset.id,
+    });
+    if (syncErr) console.warn('Vapi sync failed:', syncErr);
+    setSyncWarning(syncErr);
 
     setLaunching(false);
     setStep(3);
@@ -321,9 +335,14 @@ export default function OnboardingScreen() {
     router.replace('/(tabs)/settings');
   };
 
+  const telnyxNumber = settings?.telnyx_number?.trim() ?? '';
+  const telnyxDigits = telnyxNumber.replace(/[^+\d]/g, '');
+
   const copyNumber = async () => {
-    const num = settings?.telnyx_number || '(Connect your Telnyx number in Agent Setup)';
-    await Clipboard.setStringAsync(num);
+    if (!telnyxNumber) return;
+    await Clipboard.setStringAsync(telnyxNumber);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   };
 
   return (
@@ -511,33 +530,62 @@ export default function OnboardingScreen() {
             <Text style={styles.stepIntro}>
               Forward your existing business number to your new AI receptionist.
             </Text>
+            {syncWarning ? (
+              <View style={styles.warnBox}>
+                <Text style={styles.warnText}>
+                  Your settings are saved, but the voice assistant didn't sync: {syncWarning}. To retry, open
+                  Agent Setup, tap Change Voice, then Apply & Sync Voice.
+                </Text>
+              </View>
+            ) : null}
             <View style={styles.forwardCard}>
               <Text style={styles.forwardLabel}>Your Telnyx Business Number</Text>
-              <Text style={styles.forwardNumber}>
-                {settings?.telnyx_number?.trim() || 'Connect in Agent Setup'}
-              </Text>
+              <View style={[styles.inputIconBox, styles.forwardInput]}>
+                <Phone color={colors.accent} size={16} />
+                <TextInput
+                  style={styles.inputInner}
+                  value={settings?.telnyx_number ?? ''}
+                  onChangeText={(v) => void saveSettings({ telnyx_number: v })}
+                  placeholder="+1 555 000 1234"
+                  placeholderTextColor={colors.textDim}
+                  keyboardType="phone-pad"
+                />
+              </View>
+              {!telnyxNumber ? (
+                <Text style={styles.hint}>
+                  Enter the number you bought on Telnyx. Copy and the forwarding buttons turn on once it's here.
+                </Text>
+              ) : null}
               <Pressable
                 onPress={copyNumber}
-                style={({ pressed }) => [styles.copyButton, pressed && styles.pressed]}
+                disabled={!telnyxNumber}
+                style={({ pressed }) => [
+                  styles.copyButton,
+                  !telnyxNumber && styles.forwardDisabled,
+                  pressed && styles.pressed,
+                ]}
               >
-                <Copy color={colors.accent} size={15} />
-                <Text style={styles.copyText}>Copy</Text>
+                {copied ? <Check color={colors.accent} size={15} /> : <Copy color={colors.accent} size={15} />}
+                <Text style={styles.copyText}>{copied ? 'Copied' : 'Copy'}</Text>
               </Pressable>
             </View>
             <Text style={styles.label}>Forward your current number (one tap)</Text>
             {CARRIERS.map((c) => (
               <Pressable
                 key={c.id}
+                disabled={!telnyxDigits}
                 onPress={() => {
                   void import('react-native').then(({ Linking }) =>
                     Linking.openURL(
-                      c.id === 'tmobile'
-                        ? `tel:**21*${(settings?.telnyx_number ?? '').replace(/[^+\d]/g, '')}#`
-                        : `tel:${c.code}${(settings?.telnyx_number ?? '').replace(/[^+\d]/g, '')}`
+                      c.id === 'tmobile' ? `tel:**21*${telnyxDigits}#` : `tel:${c.code}${telnyxDigits}`
                     )
                   );
                 }}
-                style={({ pressed }) => [styles.carrierRow, pressed && styles.pressed]}
+                style={({ pressed }) => [
+                  styles.carrierRow,
+                  !telnyxDigits && styles.forwardDisabled,
+                  pressed && styles.pressed,
+                ]}
               >
                 <Link2 color={colors.accent} size={16} />
                 <View style={styles.flex}>
@@ -820,5 +868,16 @@ const styles = StyleSheet.create({
     marginTop: spacing.md,
   },
   errorText: { color: colors.red, fontFamily: font.semiBold, fontSize: 13 },
+  warnBox: {
+    backgroundColor: 'rgba(245,158,11,0.12)',
+    borderColor: 'rgba(245,158,11,0.4)',
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  warnText: { color: colors.amber, fontFamily: font.semiBold, fontSize: 13 },
+  forwardInput: { alignSelf: 'stretch', marginBottom: 10 },
+  forwardDisabled: { opacity: 0.4 },
   pressed: { opacity: 0.85 },
 });
