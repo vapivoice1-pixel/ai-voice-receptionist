@@ -186,9 +186,12 @@ function PresetCards({
 /**
  * Calls sync-vapi-assistant through the Supabase client so the anon key is sent
  * (the function requires a JWT; a bare fetch is rejected with 401). Returns a short,
- * human-readable error, or null on success.
+ * human-readable error (or null on success) plus the phone-number connection result.
  */
-async function syncAssistant(body: Record<string, unknown>): Promise<string | null> {
+type PhoneConnect = { ok: boolean; skipped?: boolean; action?: 'imported' | 'updated'; routes_to?: 'assistant' | 'webhook'; error?: string };
+type SyncOutcome = { error: string | null; phone?: PhoneConnect };
+
+async function syncAssistant(body: Record<string, unknown>): Promise<SyncOutcome> {
   const short = (m: string) =>
     m.length > 200 || /<[a-z!][^>]*>/i.test(m) ? 'The server returned an error page' : m;
   try {
@@ -206,14 +209,15 @@ async function syncAssistant(body: Record<string, unknown>): Promise<string | nu
           : undefined;
         detail = inner ?? parsed?.error ?? detail;
       }
-      return short(detail);
+      return { error: short(detail) };
     }
     const results =
       (data as { results?: Record<string, { ok?: boolean; error?: string }> } | null)?.results ?? {};
-    const failed = Object.values(results).find((r) => r && r.ok === false);
-    return failed ? short(failed.error ?? 'Vapi sync failed') : null;
+    const phone = results.phone as unknown as PhoneConnect | undefined;
+    const failed = Object.entries(results).find(([k, r]) => k !== 'phone' && r && r.ok === false)?.[1];
+    return { error: failed ? short(failed.error ?? 'Vapi sync failed') : null, phone };
   } catch (err) {
-    return short(err instanceof Error ? err.message : 'Vapi sync unreachable');
+    return { error: short(err instanceof Error ? err.message : 'Vapi sync unreachable') };
   }
 }
 
@@ -225,6 +229,8 @@ export default function OnboardingScreen() {
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [connectStatus, setConnectStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Step 1
   const [businessName, setBusinessName] = useState(settings?.business_name ?? '');
@@ -316,7 +322,7 @@ export default function OnboardingScreen() {
     void assistant;
     if (vapiErr) console.warn('settings refetch failed:', vapiErr.message);
 
-    const syncErr = await syncAssistant({
+    const { error: syncErr } = await syncAssistant({
       mode: 'both',
       business_name: businessName.trim(),
       greeting: greetingLine,
@@ -343,6 +349,19 @@ export default function OnboardingScreen() {
     await Clipboard.setStringAsync(telnyxNumber);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  // Imports the Telnyx number into Vapi and points it at your agent (done by the server).
+  const connectNumber = async () => {
+    if (!telnyxNumber) return;
+    setConnecting(true);
+    setConnectStatus(null);
+    const { error, phone } = await syncAssistant({ mode: 'inbound' });
+    setConnecting(false);
+    if (error) setConnectStatus({ ok: false, text: `Voice assistant sync failed: ${error}` });
+    else if (!phone) setConnectStatus({ ok: false, text: 'No answer from the server. Try again.' });
+    else if (!phone.ok) setConnectStatus({ ok: false, text: phone.error ?? 'Could not connect the number.' });
+    else setConnectStatus({ ok: true, text: 'Connected. Call your number to test your receptionist.' });
   };
 
   return (
@@ -554,6 +573,28 @@ export default function OnboardingScreen() {
               {!telnyxNumber ? (
                 <Text style={styles.hint}>
                   Enter the number you bought on Telnyx. Copy and the forwarding buttons turn on once it's here.
+                </Text>
+              ) : null}
+              <Pressable
+                onPress={connectNumber}
+                disabled={!telnyxNumber || connecting}
+                accessibilityRole="button"
+                accessibilityLabel="Connect number to Vapi"
+                style={({ pressed }) => [
+                  styles.connectButton,
+                  (!telnyxNumber || connecting) && styles.forwardDisabled,
+                  pressed && styles.pressed,
+                ]}
+              >
+                {connecting ? (
+                  <ActivityIndicator color={colors.bg} size="small" />
+                ) : (
+                  <Text style={styles.connectButtonText}>Connect number to Vapi</Text>
+                )}
+              </Pressable>
+              {connectStatus ? (
+                <Text style={[styles.connectNote, connectStatus.ok ? styles.connectOk : styles.connectBad]}>
+                  {connectStatus.text}
                 </Text>
               ) : null}
               <Pressable
@@ -879,5 +920,18 @@ const styles = StyleSheet.create({
   warnText: { color: colors.amber, fontFamily: font.semiBold, fontSize: 13 },
   forwardInput: { alignSelf: 'stretch', marginBottom: 10 },
   forwardDisabled: { opacity: 0.4 },
+  connectButton: {
+    alignSelf: 'stretch',
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  connectButtonText: { color: colors.bg, fontFamily: font.bold, fontSize: 14 },
+  connectNote: { fontFamily: font.medium, fontSize: 12, textAlign: 'center', marginBottom: 8 },
+  connectOk: { color: colors.green },
+  connectBad: { color: colors.amber },
   pressed: { opacity: 0.85 },
 });

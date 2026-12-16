@@ -40,7 +40,7 @@ Owner app -> edge functions: sync-vapi-assistant, start-outbound-call, takeover
 | Function | Job | verify_jwt | Secrets it reads |
 |---|---|---|---|
 | `vapi-webhook` | Enforces call routing, streams transcripts, finalizes calls, saves appointments, SMS + push alerts | **false** (Vapi calls it) | `TELNYX_API_KEY`, `EXPO_ACCESS_TOKEN` (optional) |
-| `sync-vapi-assistant` | Builds the Vapi assistant (prompt, voice, routing line, background sound) from `agent_settings` and creates/patches it | true | `VAPI_API_KEY` |
+| `sync-vapi-assistant` | Builds the Vapi assistant (prompt, voice, routing line, background sound) from `agent_settings` and creates/patches it; **also imports the Telnyx number into Vapi and points it at the agent / webhook** | true | `VAPI_API_KEY`, `TELNYX_API_KEY` |
 | `start-outbound-call` | Places an outbound call through Vapi | true | `VAPI_API_KEY` |
 | `takeover` | Bridges a live AI call to the owner's phone via Vapi `controlUrl` | true | none extra |
 
@@ -81,7 +81,13 @@ Tables: `agent_settings` (single row, fixed id `00000000-0000-0000-0000-00000000
    - ElevenLabs voices use model `eleven_flash_v2_5` once a language is picked.
    - Latency tier and humanness ratings are **editorial rankings, not benchmarks**. No pricing text anywhere in the voice UI.
    - Background sound: Off / Office / Default (= Vapi's phone default `office`) / Custom URL (https only).
-3. **Push notifications**: token saved to `agent_settings.expo_push_token`; `vapi-webhook` pushes for incoming, missed, urgent, overflow, after-hours, bypassed calls and booked appointments, and clears dead tokens.
+3. **Telnyx number -> Vapi, automatic** (`reconcilePhoneNumber` in `sync-vapi-assistant`; runs on every inbound sync, plus the "Connect number to Vapi" buttons in Agent Setup and on the last onboarding step).
+   - Finds or creates a Telnyx credential in Vapi from the `TELNYX_API_KEY` secret, imports `agent_settings.telnyx_number` (normalized to E.164), or updates it if it already exists in Vapi.
+   - 24/7 and Missed/Overflow: the inbound assistant is attached to the number. Scheduled / After Hours: the assistant is cleared (`assistantId: null`) so Vapi sends `assistant-request` to the webhook, which decides per call.
+   - Always sets the number's Server URL to `<SUPABASE_URL>/functions/v1/vapi-webhook`.
+   - Saves Vapi's phone number id into `agent_settings.telnyx_phone_number_id`, which `start-outbound-call` uses as Vapi's `phoneNumberId`. (This field used to hold a Telnyx id by mistake; the UI label now says "Vapi Phone Number ID".)
+   - Result is returned as `results.phone` (`ok`, `action` imported/updated, `routes_to`, `error`); a failure never blocks the assistant sync. Written against Vapi's documented API and tested with a simulated Vapi only; **not yet confirmed against the real Vapi account.**
+4. **Push notifications**: token saved to `agent_settings.expo_push_token`; `vapi-webhook` pushes for incoming, missed, urgent, overflow, after-hours, bypassed calls and booked appointments, and clears dead tokens.
 
 ## 7. Current state (what is verified and what is not)
 
@@ -94,7 +100,7 @@ Verified on 2026-12-14:
 **Not verified / needs checking:**
 - The app has not been re-opened since the tables were created. Calendar and Agent Setup previously showed "Could not find the table 'public.agent_settings'"; confirm that is gone.
 - The deployed edge function code may be **older than `main`**: the last auto-deploy (commit `891a02c`) failed in `supabase/setup-cli` with "rate limit exceeded" before deploying anything. Re-run it (see next steps).
-- A real call has never been run end to end (Vapi phone number settings, Telnyx forwarding, webhook URL).
+- A real call has never been run end to end. Tap "Connect number to Vapi" in Agent Setup, check Vapi, Phone Numbers, then call the number. If the number does not receive calls after a successful connect, check the Telnyx side (number active and voice-enabled; for outbound, the Telnyx connection must be on the outbound voice profile) and Vapi Call Logs.
 - Push on a real device; Inbox audio playback; voice sample clips (Vapi's published sample URLs, unverified, with an on-device fallback).
 
 ## 8. Next steps (priority order)
@@ -113,7 +119,8 @@ Verified on 2026-12-14:
 9. Test push on a real build: remote push does not work in Expo Go on Android; use a development/preview build. `EXPO_ACCESS_TOKEN` is optional.
 10. **Security**: row-level security allows `anon` full read/write on every table, and the anon key is embedded in the app (and the repo may be public). Fine for a single-owner prototype; add Supabase Auth and owner-only policies before real customer data is stored.
 11. Tests: the routing, push, sync and setup-SQL checks used during development were throwaway harnesses (mock Supabase/Vapi/Expo/Telnyx plus a PGlite run of the SQL) and are **not in the repo**. Worth adding.
-12. To make routing enforcement work for real calls, the Vapi phone number must have **no assistant attached** and its server URL set to the `vapi-webhook` URL (otherwise `assistant-request` is never sent and only the safety net runs).
+12. Routing enforcement needs the Vapi number to have **no assistant attached** and Server URL = `vapi-webhook` in Scheduled / After Hours modes; `sync-vapi-assistant` now does this automatically (see section 6, item 3).
+13. `vapi-webhook` has no shared-secret check (anyone who knows the URL can POST to it). Add a Vapi server secret / `X-Vapi-Secret` verification.
 
 ## 9. Gotchas
 

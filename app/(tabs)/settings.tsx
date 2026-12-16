@@ -60,6 +60,16 @@ import { QuickDialer } from './quick-dialer';
 type WrapperType = 'inbound' | 'outbound';
 type RoutingMode = '24_7' | 'scheduled' | 'after_hours' | 'missed_overflow';
 
+/** What sync-vapi-assistant reports about connecting the Telnyx number to Vapi. */
+type PhoneConnect = {
+  ok: boolean;
+  skipped?: boolean;
+  action?: 'imported' | 'updated';
+  number?: string;
+  routes_to?: 'assistant' | 'webhook';
+  error?: string;
+};
+
 const DAY_KEYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
 const DEFAULT_DAYS: string[] = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 const DEFAULT_START = '09:00';
@@ -587,6 +597,8 @@ export default function AgentSetupScreen() {
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [connectStatus, setConnectStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [voicePickerVisible, setVoicePickerVisible] = useState(false);
   const [presetSheetVisible, setPresetSheetVisible] = useState(false);
 
@@ -634,9 +646,12 @@ export default function AgentSetupScreen() {
    */
   const runSync = async (
     syncMode: 'inbound' | 'outbound' | 'both'
-  ): Promise<{ problem: string | null; notes: string[] }> => {
+  ): Promise<{ problem: string | null; notes: string[]; phone?: PhoneConnect }> => {
     type Result = { ok?: boolean; error?: string; warnings?: string[] };
-    type SyncBody = { error?: string; results?: { inbound?: Result; outbound?: Result } };
+    type SyncBody = {
+      error?: string;
+      results?: { inbound?: Result; outbound?: Result; phone?: PhoneConnect };
+    };
     try {
       const { data, error: fnError } = await supabase.functions.invoke('sync-vapi-assistant', {
         body: { mode: syncMode },
@@ -655,11 +670,44 @@ export default function AgentSetupScreen() {
       for (const r of [results?.inbound, results?.outbound]) {
         if (r?.warnings) notes.push(...r.warnings);
       }
+      const phone = results?.phone;
+      if (phone && phone.ok === false && phone.error) {
+        notes.push(`Phone number not connected to Vapi: ${phone.error}`);
+      }
       const failed = [results?.inbound, results?.outbound].find((r) => r && r.ok === false);
-      if (failed) return { problem: failed.error ?? 'Vapi sync failed', notes };
-      return { problem: null, notes };
+      if (failed) return { problem: failed.error ?? 'Vapi sync failed', notes, phone };
+      return { problem: null, notes, phone };
     } catch (err) {
       return { problem: err instanceof Error ? err.message : 'Vapi sync unreachable', notes: [] };
+    }
+  };
+
+  // Imports the Telnyx number into Vapi (if needed), points it at the inbound assistant /
+  // webhook, and stores Vapi's phone number id. All of that happens in sync-vapi-assistant.
+  const connectNumber = async () => {
+    if (!settings?.telnyx_number?.trim()) {
+      setConnectStatus({ ok: false, text: 'Enter your Telnyx Business Number first.' });
+      return;
+    }
+    setConnecting(true);
+    setConnectStatus(null);
+    const { problem, phone } = await runSync('inbound');
+    setConnecting(false);
+    if (problem) {
+      setConnectStatus({ ok: false, text: `Voice assistant sync failed: ${problem}` });
+    } else if (!phone) {
+      setConnectStatus({ ok: false, text: 'No answer from the server. Try again.' });
+    } else if (!phone.ok) {
+      setConnectStatus({ ok: false, text: phone.error ?? 'Could not connect the number.' });
+    } else {
+      const how =
+        phone.routes_to === 'webhook'
+          ? 'Calls are screened by your schedule before the AI answers.'
+          : 'The AI answers every call to this number.';
+      setConnectStatus({
+        ok: true,
+        text: `${phone.action === 'imported' ? 'Number added to Vapi and connected' : 'Number connected'}. ${how} Call it to test.`,
+      });
     }
   };
 
@@ -849,15 +897,33 @@ export default function AgentSetupScreen() {
               placeholderTextColor={colors.textDim}
               keyboardType="phone-pad"
             />
-            <Text style={styles.fieldLabel}>Telnyx Phone Number ID</Text>
+            <Text style={styles.fieldLabel}>Vapi Phone Number ID (filled in automatically)</Text>
             <TextInput
               style={styles.input}
               value={settings?.telnyx_phone_number_id ?? ''}
               onChangeText={(v) => void saveSettings({ telnyx_phone_number_id: v })}
-              placeholder="Shared by inbound & outbound"
+              placeholder="Appears after you connect the number"
               placeholderTextColor={colors.textDim}
               autoCapitalize="none"
             />
+            <Pressable
+              onPress={connectNumber}
+              disabled={connecting}
+              accessibilityRole="button"
+              accessibilityLabel="Connect number to Vapi"
+              style={({ pressed }) => [styles.connectBtn, (pressed || connecting) && styles.pressed]}
+            >
+              {connecting ? (
+                <ActivityIndicator color={colors.accent} size="small" />
+              ) : (
+                <Text style={styles.connectBtnText}>Connect number to Vapi</Text>
+              )}
+            </Pressable>
+            {connectStatus ? (
+              <Text style={[styles.connectNote, connectStatus.ok ? styles.connectOk : styles.connectBad]}>
+                {connectStatus.text}
+              </Text>
+            ) : null}
             <Text style={styles.fieldLabel}>Owner Break-In Phone</Text>
             <TextInput
               style={styles.input}
@@ -1344,6 +1410,19 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   changeVoiceText: { color: colors.accent, fontFamily: font.semiBold, fontSize: 13 },
+  connectBtn: {
+    marginTop: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.accentDim,
+    borderRadius: radius.md,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  connectBtnText: { color: colors.accent, fontFamily: font.semiBold, fontSize: 14 },
+  connectNote: { fontFamily: font.medium, fontSize: 12, marginTop: 8 },
+  connectOk: { color: colors.green },
+  connectBad: { color: colors.amber },
   presetRow: {
     flexDirection: 'row',
     alignItems: 'center',

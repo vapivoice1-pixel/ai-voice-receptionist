@@ -404,6 +404,118 @@ function languagePromptLine(language: VoiceLanguage): string {
   return '';
 }
 
+
+// ---------------------------------------------------------------------------
+// Telnyx number -> Vapi (import + routing), so no manual dashboard steps.
+//
+// Uses the Telnyx v2 key already stored as the TELNYX_API_KEY secret:
+//   1. find (or create) a Telnyx credential in Vapi,
+//   2. import the owner's Telnyx number into Vapi (or update it if already there),
+//   3. point it at the inbound assistant, or, for Scheduled / After Hours routing, leave the
+//      assistant empty so Vapi asks our webhook (assistant-request) on every call,
+//   4. set the number's Server URL to the vapi-webhook function,
+//   5. save Vapi's phone number id in agent_settings.telnyx_phone_number_id (used for outbound calls).
+// ---------------------------------------------------------------------------
+interface PhoneResult {
+  ok: boolean;
+  skipped?: boolean;
+  action?: 'imported' | 'updated';
+  phone_number_id?: string;
+  number?: string;
+  routes_to?: 'assistant' | 'webhook';
+  error?: string;
+}
+
+function toE164(raw: unknown): string | null {
+  const text = String(raw ?? '').trim();
+  const digits = text.replace(/\D/g, '');
+  if (!digits) return null;
+  if (text.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? `+${digits}` : null;
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  return null;
+}
+
+async function vapiCall(vapiKey: string, path: string, method: string, body?: unknown) {
+  const res = await fetch(`https://api.vapi.ai${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${vapiKey}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok, status: res.status, data };
+}
+
+function vapiErrorText(data: any, fallback: string): string {
+  const m = data?.message;
+  const text = Array.isArray(m) ? m.join('; ') : typeof m === 'string' ? m : data?.error;
+  return typeof text === 'string' && text ? text : fallback;
+}
+
+async function reconcilePhoneNumber(args: {
+  vapiKey: string;
+  telnyxKey: string | undefined;
+  rawNumber: unknown;
+  businessName: string;
+  assistantId: string | undefined;
+  mode: RoutingMode;
+  webhookUrl: string;
+}): Promise<PhoneResult> {
+  const { vapiKey, telnyxKey, rawNumber, businessName, assistantId, mode, webhookUrl } = args;
+  if (!String(rawNumber ?? '').trim()) return { ok: true, skipped: true };
+
+  const number = toE164(rawNumber);
+  if (!number) {
+    return { ok: false, error: `"${String(rawNumber).trim()}" is not a valid phone number. Use a format like +12135550123.` };
+  }
+  if (!assistantId) {
+    return { ok: false, number, error: 'The inbound assistant was not created, so the number cannot be connected yet.' };
+  }
+
+  // Scheduled / After Hours: no assistant on the number, so every call is decided by the webhook.
+  const routesTo: 'assistant' | 'webhook' = mode === 'scheduled' || mode === 'after_hours' ? 'webhook' : 'assistant';
+  const routing = { assistantId: routesTo === 'assistant' ? assistantId : null, server: { url: webhookUrl } };
+
+  const list = await vapiCall(vapiKey, '/phone-number', 'GET');
+  if (!list.ok) return { ok: false, number, error: `Could not read your Vapi numbers: ${vapiErrorText(list.data, `HTTP ${list.status}`)}` };
+  const numbers: any[] = Array.isArray(list.data) ? list.data : Array.isArray(list.data?.results) ? list.data.results : [];
+  const existing = numbers.find((n) => toE164(n?.number) === number);
+
+  if (existing?.id) {
+    const upd = await vapiCall(vapiKey, `/phone-number/${existing.id}`, 'PATCH', routing);
+    if (!upd.ok) return { ok: false, number, error: `Could not update the number in Vapi: ${vapiErrorText(upd.data, `HTTP ${upd.status}`)}` };
+    return { ok: true, action: 'updated', phone_number_id: existing.id, number, routes_to: routesTo };
+  }
+
+  if (!telnyxKey) {
+    return { ok: false, number, error: 'TELNYX_API_KEY is not set in Supabase secrets, so the number cannot be imported into Vapi.' };
+  }
+
+  const creds = await vapiCall(vapiKey, '/credential', 'GET');
+  const credList: any[] = Array.isArray(creds.data) ? creds.data : Array.isArray(creds.data?.results) ? creds.data.results : [];
+  let credentialId: string | undefined = credList.find((c) => c?.provider === 'telnyx')?.id;
+  if (!credentialId) {
+    const made = await vapiCall(vapiKey, '/credential', 'POST', { provider: 'telnyx', apiKey: telnyxKey, name: 'Telnyx' });
+    if (!made.ok || !made.data?.id) {
+      return { ok: false, number, error: `Could not save your Telnyx key in Vapi: ${vapiErrorText(made.data, `HTTP ${made.status}`)}` };
+    }
+    credentialId = made.data.id as string;
+  }
+
+  const created = await vapiCall(vapiKey, '/phone-number', 'POST', {
+    provider: 'telnyx',
+    number,
+    credentialId,
+    name: `${businessName} line`,
+    ...(routesTo === 'assistant' ? { assistantId } : {}),
+    server: routing.server,
+  });
+  if (!created.ok || !created.data?.id) {
+    return { ok: false, number, error: `Vapi could not import the number: ${vapiErrorText(created.data, `HTTP ${created.status}`)}` };
+  }
+  return { ok: true, action: 'imported', phone_number_id: created.data.id as string, number, routes_to: routesTo };
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 200, headers: corsHeaders });
 
@@ -434,6 +546,7 @@ Deno.serve(async (req) => {
       mode === 'both' ? ['inbound', 'outbound'] : [mode];
     const results: Record<string, unknown> = {};
     let routingInvalid = false;
+    let inboundMode: RoutingMode = '24_7';
 
     for (const wrapper of wrappers) {
       const cfg: any = { ...((wrapper === 'inbound' ? s.inbound_config : s.outbound_config) ?? {}) };
@@ -456,6 +569,7 @@ Deno.serve(async (req) => {
           };
           continue;
         }
+        inboundMode = routing.mode;
         routingDecision = evaluateRouting(routing, new Date());
       }
 
@@ -619,6 +733,34 @@ Deno.serve(async (req) => {
         };
       } else {
         results[wrapper] = { ok: true, assistant_id: vapiData.id, routing: routingInfo, voice: voiceInfo, warnings };
+      }
+    }
+
+    // Connect the Telnyx number to Vapi whenever the inbound assistant is synced.
+    if (wrappers.includes('inbound')) {
+      const inboundResult = results.inbound as { ok?: boolean; assistant_id?: string } | undefined;
+      if (inboundResult?.ok) {
+        try {
+          const phone = await reconcilePhoneNumber({
+            vapiKey: vapiApiKey,
+            telnyxKey: Deno.env.get('TELNYX_API_KEY'),
+            rawNumber: s.telnyx_number,
+            businessName: s.business_name || 'Business',
+            assistantId: inboundResult.assistant_id,
+            mode: inboundMode,
+            webhookUrl: `${Deno.env.get('SUPABASE_URL')}/functions/v1/vapi-webhook`,
+          });
+          results.phone = phone;
+          if (phone.ok && phone.phone_number_id && phone.phone_number_id !== s.telnyx_phone_number_id) {
+            const { error: idErr } = await supabase
+              .from('agent_settings')
+              .update({ telnyx_phone_number_id: phone.phone_number_id })
+              .eq('id', SETTINGS_ID);
+            if (idErr) console.error('Failed to save Vapi phone number id:', idErr.message);
+          }
+        } catch (err) {
+          results.phone = { ok: false, error: err instanceof Error ? err.message : 'Could not reach Vapi' } satisfies PhoneResult;
+        }
       }
     }
 
